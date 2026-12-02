@@ -1,50 +1,41 @@
 # misc utility functions...
 
-import sys
-import os
+import codecs
+import decimal
+import fcntl
 import json
 import logging
+import os
+import re
+import shutil
 import signal
+import sys
 import threading
 import time
-import fcntl
-import shutil
 import uuid
-import decimal
-from time import sleep
+from collections.abc import Callable, Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager, suppress
 from datetime import datetime
 from enum import IntEnum
-from contextlib import contextmanager, AbstractContextManager
-from typing import (
-    Tuple,
-    Dict,
-    Set,
-    Iterator,
-    List,
-    TypeVar,
-    Generic,
-    Optional,
-    Callable,
-    Generator,
-    Any,
-    TYPE_CHECKING,
-)
+from time import sleep
 from types import FrameType
-from importlib.util import find_spec
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    BinaryIO,
+    Generic,
+    NamedTuple,
+    TypeVar,
+)
 
-# Prefer the non-deprecated import path, but keep compatibility with python-json-logger
-# 2.0.7 while conda-forge catches up: https://github.com/conda-forge/python-json-logger-feedstock/issues/19
-if find_spec("pythonjsonlogger.json") is not None:
-    from pythonjsonlogger import json as jsonlogger
-else:
-    from pythonjsonlogger import jsonlogger  # type: ignore[no-redef]
+from pythonjsonlogger import json as jsonlogger
 
 if TYPE_CHECKING:
     from . import Env, Value
 
 T = TypeVar("T")
 
-__all__: List[str] = []
+__all__: list[str] = []
 
 
 def export(obj: T) -> T:
@@ -82,7 +73,7 @@ def wdl_version_geq(version: str, minimum: WDLVersion) -> bool:
 
 
 @export
-def strip_leading_whitespace(txt: str) -> Tuple[int, str]:
+def strip_leading_whitespace(txt: str) -> tuple[int, str]:
     # Given a multi-line string, determine the largest w such that each line
     # begins with at least w whitespace characters. Return w and the string
     # with w characters removed from the beginning of each line.
@@ -112,27 +103,24 @@ def strip_leading_whitespace(txt: str) -> Tuple[int, str]:
 class AdjM(Generic[T]):
     # A sparse adjacency matrix for topological sorting
     # which we should not have implemented ourselves
-    _forward: Dict[T, Set[T]]
-    _reverse: Dict[T, Set[T]]
-    _unconstrained: Set[T]
+    _forward: dict[T, set[T]]
+    _reverse: dict[T, set[T]]
+    _unconstrained: set[T]
 
     def __init__(self) -> None:
-        self._forward = dict()
-        self._reverse = dict()
+        self._forward = {}
+        self._reverse = {}
         self._unconstrained = set()
 
     def sinks(self, source: T) -> Iterator[T]:
-        for sink in self._forward.get(source, []):
-            yield sink
+        yield from self._forward.get(source, [])
 
     def sources(self, sink: T) -> Iterator[T]:
-        for source in self._reverse.get(sink, []):
-            yield source
+        yield from self._reverse.get(sink, [])
 
     @property
     def nodes(self) -> Iterator[T]:
-        for node in self._forward:
-            yield node
+        yield from self._forward
 
     @property
     def unconstrained(self) -> Iterator[T]:
@@ -181,7 +169,7 @@ class AdjM(Generic[T]):
 
 
 @export
-def topsort(adj: AdjM[T]) -> List[T]:
+def topsort(adj: AdjM[T]) -> list[T]:
     # topsort node IDs in adj (destroys adj)
     # if there's a cycle, raises err: StopIteration with err.node = ID of a
     # node involved in a cycle.
@@ -264,11 +252,9 @@ def write_values_json(
 
 
 @export
-def provision_run_dir(name: str, parent_dir: Optional[str], last_link: bool = False) -> str:
+def provision_run_dir(name: str, parent_dir: str | None, last_link: bool = False) -> str:
     here = (
-        (parent_dir in [".", "./"] or parent_dir.endswith("/.") or parent_dir.endswith("/./"))
-        if parent_dir
-        else False
+        (parent_dir in [".", "./"] or parent_dir.endswith(("/.", "/./"))) if parent_dir else False
     )
     parent_dir = os.path.abspath(parent_dir or os.getcwd())
 
@@ -282,7 +268,7 @@ def provision_run_dir(name: str, parent_dir: Optional[str], last_link: bool = Fa
         # create timestamp-named directory
         while not run_dir:
             run_dir = os.path.join(
-                parent_dir, datetime.today().strftime("%Y%m%d_%H%M%S") + "_" + name
+                parent_dir, datetime.now().astimezone().strftime("%Y%m%d_%H%M%S") + "_" + name
             )
             try:
                 os.makedirs(run_dir, exist_ok=False)
@@ -303,9 +289,9 @@ def provision_run_dir(name: str, parent_dir: Optional[str], last_link: bool = Fa
 @export
 class StructuredLogMessage:
     message: str
-    kwargs: Dict[str, Any]
+    kwargs: dict[str, Any]
 
-    # from https://docs.python.org/3.8/howto/logging-cookbook.html#implementing-structured-logging
+    # from https://docs.python.org/3/howto/logging-cookbook.html#implementing-structured-logging
     def __init__(self, _message: str, **kwargs) -> None:
         self.message = _message
         self.kwargs = kwargs
@@ -327,7 +313,7 @@ class StructuredLogMessageJSONFormatter(jsonlogger.JsonFormatter):
         return super().format(rec)
 
     def add_fields(
-        self, log_record: Dict[str, Any], record: logging.LogRecord, message_dict: Dict[str, Any]
+        self, log_record: dict[str, Any], record: logging.LogRecord, message_dict: dict[str, Any]
     ) -> None:
         super().add_fields(log_record, record, message_dict)
         log_record["timestamp"] = round(record.created, 3)
@@ -377,7 +363,7 @@ class ANSI:
     SHOW_CURSOR: str = "\x1b[?25h"
 
 
-def _ansilen(parts: List[str]) -> int:
+def _ansilen(parts: list[str]) -> int:
     return sum([len(s) for s in parts if s[0] != "\x1b"])
 
 
@@ -390,7 +376,7 @@ __all__.append("LOGGING_FORMAT")
 @contextmanager
 def configure_logger(
     force_tty: bool = False, json: bool = False
-) -> Iterator[Callable[[List[str]], None]]:
+) -> Iterator[Callable[[list[str]], None]]:
     """
     contextmanager to set up the root/stderr logger; yields a function to set the status line at
     the bottom of the screen (if stderr isatty, else it does nothing)
@@ -404,12 +390,15 @@ def configure_logger(
         status line can be set at any time. It will be truncated to the terminal width.
         """
 
-        _singleton: "Optional[_StatusLineStandardErrorHandler]" = None
+        _singleton: "_StatusLineStandardErrorHandler | None" = None
         _status: str = ""
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            assert not self.__class__._singleton
+            assert not self.__class__._singleton, (
+                "status-line log handler already active in this process: at most one "
+                "configure_logger() status-line context may be live at a time"
+            )
             self.__class__._singleton = self
 
         def emit(self, record: logging.LogRecord) -> None:
@@ -429,7 +418,7 @@ def configure_logger(
             finally:
                 self.release()
 
-        def set_status(self, new_status: List[str]) -> None:
+        def set_status(self, new_status: list[str]) -> None:
             cols = shutil.get_terminal_size().columns
             if _ansilen(new_status) > cols:
                 new_status = new_status.copy()
@@ -462,7 +451,8 @@ def configure_logger(
             fmt = COLORED_LOGGING_FORMAT
 
             # monkey-patch _StatusLineStandardErrorHandler over coloredlogs.StandardErrorHandler for
-            # coloredlogs.install() to instantiate
+            # coloredlogs.install() to instantiate (undone on exit below; the handler
+            # is a process-wide singleton)
             coloredlogs.StandardErrorHandler = _StatusLineStandardErrorHandler  # type: ignore
             sys.stderr.write(ANSI.HIDE_CURSOR)  # hide cursor
 
@@ -485,58 +475,159 @@ def configure_logger(
             if tty:
                 sys.stderr.write(ANSI.CLEAR)  # wipe the status line
                 sys.stderr.write(ANSI.SHOW_CURSOR)  # un-hide cursor
+                # undo the monkey-patch & singleton asserted above: otherwise they
+                # leak into any later configure_logger() in this process, whose
+                # coloredlogs.install() would re-instantiate this class and trip
+                # the singleton assertion
+                coloredlogs.StandardErrorHandler = _StatusLineStandardErrorHandler.__base__  # type: ignore
+                _StatusLineStandardErrorHandler._singleton = None
+
+
+_TAIL_CHUNK_BYTES = 65536
+_TAIL_MAX_LINE = 4096
+
+# Line terminators recognized when tailing a log file. As with python's universal newlines (which
+# the previous implementation got for free by reading the file in text mode), a lone \r also
+# terminates a line -- otherwise a CLI tool's \r-delimited progress bar would read as one
+# ever-growing line, and trip the oversized-line guard below.
+_TAIL_EOL = re.compile(r"\r\n|\r|\n")
+
+
+class _TailStream(NamedTuple):
+    """The open log file, its incremental UTF-8 decoder, and the partial trailing line to carry
+    into the next poll."""
+
+    fh: BinaryIO
+    decoder: codecs.IncrementalDecoder
+    leftover: str = ""
+
+
+class _TailStopped:
+    """We gave up on the file after an error, closed it, and won't read it again."""
+
+
+_TAIL_STOPPED = _TailStopped()
+
+# Tailing is in one of three states: not opened yet (None -- each poll retries, since the writer
+# may not have created the file), streaming, or stopped.
+_TailState = None | _TailStream | _TailStopped
+
+
+def _tail_close(state: _TailState) -> _TailStopped:
+    """Close the file if it's open and return the terminal state. The only way to stop."""
+    if isinstance(state, _TailStream):
+        with suppress(Exception):  # a failure closing a read handle isn't actionable
+            state.fh.close()
+    return _TAIL_STOPPED
+
+
+def _tail_emit_lines(buf: str, final: bool, emit: Callable[[str], None]) -> str:
+    r"""
+    Feed each complete line in ``buf`` to ``emit``, normalized to a single trailing \n, and return
+    the leftover partial line for the caller to carry into the next call. Holds no state of its
+    own, and emits as it scans rather than accumulating. Raises if a line exceeds _TAIL_MAX_LINE.
+
+    Unless ``final``, a \r at the very end of ``buf`` is left in the leftover rather than taken as
+    a terminator, since the writer may yet complete it into \r\n.
+    """
+    start = 0
+    while True:
+        eol = _TAIL_EOL.search(buf, start)
+        if not eol or (not final and eol.group() == "\r" and eol.end() == len(buf)):
+            return buf[start:]
+        if eol.start() - start >= _TAIL_MAX_LINE:
+            raise RuntimeError(f"log line exceeds {_TAIL_MAX_LINE} characters")
+        emit(buf[start : eol.start()] + "\n")
+        start = eol.end()
 
 
 @export
 @contextmanager
-def PygtailLogger(
+def TailLogger(
     logger: logging.Logger,
     filename: str,
-    callback: Optional[Callable[[str], None]] = None,
+    callback: Callable[[str], None] | None = None,
     level: int = VERBOSE_LEVEL,
 ) -> Iterator[Callable[[], None]]:
-    """
-    Helper for streaming task stderr into logger using pygtail. Context manager yielding a function
-    which reads the latest lines from the file and writes them into logger at verbose level. This
-    function also runs automatically on context exit.
+    r"""
+    Helper for streaming an append-only log file (e.g. task stderr.txt) into a logger. Context
+    manager yielding a function which reads any newly-appended complete lines from the file and
+    passes each to ``callback`` (default: log at ``level``). The function is also called
+    automatically on context exit. It isn't thread-safe: call it from one thread only.
 
-    Stops if it sees a line greater than 4KB, in case writer goes haywire.
-    """
-    from pygtail import Pygtail  # delayed heavy import
+    Only whole terminated lines are emitted; a trailing partial line is buffered until the writer
+    completes it. Lines may be terminated by \n, \r\n, or \r, and are passed to ``callback``
+    normalized to a single trailing \n. Stops (with a warning) if an unterminated line exceeds
+    4 KiB, in case the writer goes haywire.
 
-    pygtail = None
-    if logger.isEnabledFor(level):
-        pygtail = Pygtail(filename, full_lines=True)
+    The file is read in binary and decoded incrementally as UTF-8 (invalid bytes are replaced with
+    U+FFFD). This correctly handles a multi-byte character whose bytes are only partially written
+    (or partially read) at poll time: the incomplete tail is held by the decoder and completed on a
+    later poll, rather than being corrupted by decoding a torn byte sequence. A multi-byte sequence
+    that is never completed (e.g. because the writer died) is simply dropped along with the rest of
+    its unterminated line, consistent with how any other trailing partial line is handled.
+
+    Each poll reads the file in bounded chunks, emitting the complete lines from each chunk before
+    reading the next, so that a large backlog (a task that wrote a lot of stderr since the previous
+    poll) streams through in constant memory instead of being buffered whole.
+    """
     logger2 = logger.getChild("stderr")
 
     def default_callback(line: str) -> None:
-        assert len(line) <= 4096, "line > 4KB"
         logger2.log(level, line.rstrip())
 
-    callback = callback or default_callback
+    cb = callback or default_callback
+    enabled = logger.isEnabledFor(level)
+
+    state: _TailState = None
+
+    def drain(final: bool) -> None:
+        nonlocal state
+        if isinstance(state, _TailStopped) or not enabled:
+            return
+        try:
+            if state is None:
+                try:
+                    state = _TailStream(
+                        # handle owned by _TailStream state; closed by _tail_close()
+                        open(filename, "rb"),  # noqa: SIM115
+                        codecs.getincrementaldecoder("utf-8")(errors="replace"),
+                    )
+                except FileNotFoundError:
+                    return  # writer hasn't created it (yet); try again on the next poll
+            fh, decoder, leftover = state
+            for chunk in iter(lambda: fh.read(_TAIL_CHUNK_BYTES), b""):
+                leftover = _tail_emit_lines(leftover + decoder.decode(chunk), False, cb)
+                if len(leftover) > _TAIL_MAX_LINE:
+                    raise RuntimeError(f"unterminated log line exceeds {_TAIL_MAX_LINE} characters")
+            if final:
+                leftover = _tail_emit_lines(leftover, True, cb)
+            state = state._replace(leftover=leftover)
+        except Exception as exn:
+            logger.warning(
+                StructuredLogMessage("log stream is incomplete", filename=filename, error=str(exn))
+            )
+            state = _tail_close(state)
 
     def poll() -> None:
-        nonlocal pygtail
-        if pygtail:
-            try:
-                for line in pygtail:
-                    callback(line)
-            except Exception as exn:
-                # cf. https://github.com/bgreenlee/pygtail/issues/48
-                logger.warning(
-                    StructuredLogMessage(
-                        "log stream is incomplete", filename=filename, error=str(exn)
-                    )
-                )
-                pygtail = None
+        drain(False)
 
     try:
         yield poll
     finally:
-        poll()
+        try:
+            drain(True)
+        finally:
+            state = _tail_close(state)
 
 
-_terminating: Optional[bool] = None
+# Deprecated alias for the name used before miniwdl v1.16; out-of-tree container backends import
+# it from here.
+PygtailLogger = TailLogger
+__all__.append("PygtailLogger")
+
+
+_terminating: bool | None = None
 _terminating_lock: threading.Lock = threading.Lock()
 
 
@@ -562,7 +653,7 @@ def TerminationSignalFlag(logger: logging.Logger) -> Iterator[Callable[[], bool]
         # don't trap SIGPIPE -- Python has a default handler to generate BrokenPipeError
     ]
 
-    def handle_signal(sig: int, frame: Optional[FrameType]) -> None:
+    def handle_signal(sig: int, frame: FrameType | None) -> None:
         global _terminating
         if not _terminating:
             if sig != signal.SIGUSR1:
@@ -574,13 +665,10 @@ def TerminationSignalFlag(logger: logging.Logger) -> Iterator[Callable[[], bool]
         _terminating = True
 
     global _terminating
-    global _terminating_lock
     restore_signal_handlers = None
     with _terminating_lock:
         if _terminating is None:
-            restore_signal_handlers = dict(
-                (sig, signal.signal(sig, handle_signal)) for sig in signals
-            )
+            restore_signal_handlers = {sig: signal.signal(sig, handle_signal) for sig in signals}
             _terminating = False
     try:
         yield lambda: _terminating or False
@@ -661,11 +749,11 @@ def pathsize(path: str) -> int:
     return ans
 
 
-def splitall(path: str) -> List[str]:
+def splitall(path: str) -> list[str]:
     """
     https://www.oreilly.com/library/view/python-cookbook/0596001673/ch04s16.html
     """
-    allparts: List[str] = []
+    allparts: list[str] = []
     while True:
         parts = os.path.split(path)
         if parts[0] == path:  # sentinel for absolute paths
@@ -743,7 +831,7 @@ def LoggingFileHandler(
 @export
 @contextmanager
 def compose_coroutines(
-    generators: List[Callable[[Any], Generator[Any, Any, None]]], x: Any
+    generators: list[Callable[[Any], Generator[Any, Any, None]]], x: Any
 ) -> Iterator[Generator[Any, Any, None]]:
     """
     Coroutine (generator) which composes several other coroutines to run in lockstep for one or
@@ -768,12 +856,13 @@ def compose_coroutines(
                 try:
                     x = yield x
                 except Exception as exn:
+                    cur_exn = exn
                     for cor in cors:
                         try:
-                            cor.throw(exn)
+                            cor.throw(cur_exn)
                         except Exception as exn2:
-                            exn = exn2
-                    raise exn
+                            cur_exn = exn2
+                    raise cur_exn
                 # pass value through coroutines
                 cor_exn = None
                 for cor in cors:
@@ -817,11 +906,11 @@ class FlockHolder(AbstractContextManager):
     """
 
     _lock: threading.Lock
-    _flocks: Dict[str, Tuple[int, bool]]
+    _flocks: dict[str, tuple[int, bool]]
     _entries: int
     _logger: logging.Logger
 
-    def __init__(self, logger: Optional[logging.Logger] = None) -> None:
+    def __init__(self, logger: logging.Logger | None = None) -> None:
         self._lock = threading.Lock()
         self._flocks = {}
         self._entries = 0
@@ -856,7 +945,7 @@ class FlockHolder(AbstractContextManager):
     def flock(
         self,
         filename: str,
-        mode: Optional[int] = None,
+        mode: int | None = None,
         exclusive: bool = False,
         wait: bool = False,
     ) -> int:

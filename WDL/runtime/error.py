@@ -1,6 +1,9 @@
-from typing import Union, Dict, Any, Optional
-from ..Error import RuntimeError as _RuntimeError, SourcePosition
-from ..Tree import Task as _Task, Workflow as _Workflow
+from typing import Any
+
+from ..Error import RuntimeError as _RuntimeError
+from ..Error import SourcePosition
+from ..Tree import Task as _Task
+from ..Tree import Workflow as _Workflow
 from . import _statusbar
 
 
@@ -62,15 +65,11 @@ class Interrupted(_RuntimeError):
     Task was interrupted by an exogenous problem (e.g. worker node went down)
     """
 
-    pass
-
 
 class OutputError(_RuntimeError):
     """
     Failure whilst gathering task outputs
     """
-
-    pass
 
 
 class DownloadFailed(_RuntimeError):
@@ -89,11 +88,11 @@ class DownloadFailed(_RuntimeError):
 class RunFailed(_RuntimeError):
     """"""
 
-    exe: Union[_Task, _Workflow]
+    exe: _Task | _Workflow
     run_id: str
     run_dir: str
 
-    def __init__(self, exe: Union[_Task, _Workflow], run_id: str, run_dir: str, **kwargs) -> None:
+    def __init__(self, exe: _Task | _Workflow, run_id: str, run_dir: str, **kwargs) -> None:
         super().__init__(
             f"{'task' if isinstance(exe, _Task) else 'workflow'} {exe.name} "
             f"({exe.pos.uri} Ln {exe.pos.line} Col {exe.pos.column}) failed",
@@ -106,16 +105,16 @@ class RunFailed(_RuntimeError):
 
 
 def error_json(
-    exn: BaseException, cause: Optional[Exception] = None, traceback: Optional[str] = None
-) -> Dict[str, Any]:
+    exn: BaseException, cause: Exception | None = None, traceback: str | None = None
+) -> dict[str, Any]:
     """
     Make a json-dumpable dict to write into error sentinel file
     """
 
-    def pos_json(pos: SourcePosition) -> Dict[str, Any]:
+    def pos_json(pos: SourcePosition) -> dict[str, Any]:
         return {"source": pos.abspath, "line": pos.line, "column": pos.column}
 
-    info: Dict[str, Any] = {"error": exn.__class__.__name__}
+    info: dict[str, Any] = {"error": exn.__class__.__name__}
     pos = None
     if isinstance(exn, RunFailed):
         exe = getattr(exn, "exe")
@@ -126,16 +125,36 @@ def error_json(
         # follow __cause__s to find the original triggering exception
         from_exn: BaseException = exn
         from_run = None
-        from_dir = dir
+        from_dir = None
         from_pos = pos
+        seen: set[tuple[int, bool]] = set()
+        cyclic = False
         while isinstance(from_exn, RunFailed):
+            if (id(from_exn), cause is not None) in seen:
+                # a repeated (exception, override-pending) state means there is no
+                # terminal cause to report
+                cyclic = True
+                break
+            seen.add((id(from_exn), cause is not None))
+            # descend one wrapper per iteration; from_run/from_dir end up
+            # holding the innermost wrapper's values
             from_pos = getattr(getattr(from_exn, "exe"), "pos", from_pos)
             from_dir = getattr(from_exn, "run_dir")
             from_run = getattr(from_exn, "run_id")
-            from_exn = cause or from_exn.__cause__ or from_exn
-            from_pos = getattr(from_exn, "pos", from_pos)
+            # a caller-supplied cause overrides the first hop only
+            next_exn = cause or from_exn.__cause__
+            if next_exn is None or next_exn is from_exn:
+                break
+            from_exn = next_exn
+            # adopt the terminal exception's own position when it has a real
+            # one; a pos of None must not erase the wrapper's position
+            next_pos = getattr(from_exn, "pos", None)
+            if isinstance(next_pos, SourcePosition):
+                from_pos = next_pos
             cause = None
-        if from_exn and from_exn is not exn:
+        # report the terminal exception as the cause, annotated with the
+        # innermost wrapper's run/dir and the position resolved above
+        if not cyclic and from_exn and from_exn is not exn:
             info["cause"] = error_json(from_exn)
             info["cause"]["run"] = from_run
             info["cause"]["dir"] = from_dir

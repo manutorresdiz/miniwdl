@@ -1,16 +1,40 @@
-from typing import Optional, Tuple, Set
-from ._grammar_old import productions_common1, productions_pre_1_0, productions_1_0, productions_1_1
+from ._grammar_old import productions_1_0, productions_1_1, productions_common1, productions_pre_1_0
 
 # Keywords for each version of the WDL grammar.
 keywords = {}
-keywords["draft-2"] = set(
-    "Array File Float Int Map None Pair String"
-    " as call command else false if import input left meta object output"
-    " parameter_meta right runtime scatter task then true workflow".split(" ")
-)
-keywords["1.0"] = keywords["draft-2"] | set(["alias", "struct"])
+keywords["draft-2"] = {
+    "Array",
+    "File",
+    "Float",
+    "Int",
+    "Map",
+    "None",
+    "Pair",
+    "String",
+    "as",
+    "call",
+    "command",
+    "else",
+    "false",
+    "if",
+    "import",
+    "input",
+    "left",
+    "meta",
+    "object",
+    "output",
+    "parameter_meta",
+    "right",
+    "runtime",
+    "scatter",
+    "task",
+    "then",
+    "true",
+    "workflow",
+}
+keywords["1.0"] = keywords["draft-2"] | {"alias", "struct"}
 keywords["1.1"] = keywords["1.0"]
-keywords["1.2"] = keywords["1.1"] | set(["Directory", "env", "hints", "requirements"])
+keywords["1.2"] = keywords["1.1"] | {"Directory", "env", "hints", "requirements"}
 keywords["development"] = keywords["1.2"]
 
 # Grammar versions and their definitions. The productions for WDL 1.2 and development will be
@@ -48,11 +72,14 @@ conditional: "if" "(" expr ")" "{" inner_workflow_element* "}"
 
 call: "call" namespaced_ident ("after" CNAME)* _call_body? -> call
     | "call" namespaced_ident "as" CNAME ("after" CNAME)* _call_body? -> call_as
+    | _CALL_TRY namespaced_ident ("after" CNAME)* _call_body? -> call_try
+    | _CALL_TRY namespaced_ident "as" CNAME ("after" CNAME)* _call_body? -> call_try_as
 namespaced_ident: CNAME ("." CNAME)*
 call_inputs: input_colon? [call_input ("," call_input)*] ","?
 input_colon: "input" ":"
 _call_body: "{" call_inputs? "}"
 call_input: CNAME ["=" expr]
+_CALL_TRY.10: "call?"
 
 ?workflow_outputs: output_decls
 
@@ -98,7 +125,7 @@ hints_section: hints_object
 hints_object: "hints" "{" [hint_kv (","? hint_kv)*] ","? "}"
 hint_kv: CNAME ":" hint_value
 ?hint_value: expr | hints_object | io_hint
-io_hint: ("input" | "output") "{" [io_hint_kv ("," io_hint_kv)*] ","? "}"
+!io_hint: ("input" | "output") "{" [io_hint_kv ("," io_hint_kv)*] ","? "}"
 io_hint_kv: CNAME ("." CNAME)* ":" hint_value
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -259,6 +286,6 @@ COMMENT: /[ \t]*/ "#" /[^\r\n]*/
 versions["1.2"] = versions["development"]
 
 
-def get(version: Optional[str] = None) -> Tuple[str, Set[str]]:
+def get(version: str | None = None) -> tuple[str, set[str]]:
     version = version or "1.0"
     return (versions[version], keywords[version])

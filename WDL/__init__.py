@@ -1,31 +1,39 @@
 """
 `miniwdl <https://github.com/chanzuckerberg/miniwdl/>`_ is a developer toolkit and local runner for
-the bioinformatics-focused `Workflow Description Language (WDL) <http://openwdl.org/>`_. This
-documentation covers the Python3 ``WDL`` package facilitating parsing & static analysis of WDL
-documents. Simply ``import WDL`` once miniwdl has been installed.
+the bioinformatics-focused `Workflow Description Language (WDL) <https://openwdl.org/>`_. This
+documentation covers the Python ``WDL`` package, which provides parsing, static analysis, and
+execution of WDL documents. Simply ``import WDL`` once miniwdl has been installed.
 
 * `GitHub repo <https://github.com/chanzuckerberg/miniwdl/>`_ for installation and further background
 * `Codelabs <https://miniwdl.readthedocs.io/en/latest/WDL.html#python-codelabs>`_ on using this package
 """
 
-import sys
-import os
-from typing import List, Optional, Callable, Dict, Any, Awaitable, Union
+import os  # noqa: I001 (import block order is load-bearing; see note at the . import below)
+from collections.abc import Awaitable, Callable
+
+from typing import Any
+
+# NOTE: submodule import order is load-bearing for this package's circular imports
+# (importing _parser early triggers Tree to fully initialize before _parser's own
+# module-level annotations are evaluated); do not sort.
 from . import _util, _parser, Error, Type, Value, Env, Expr, Tree, Walker
 from .Tree import (  # noqa: F401
+    Call,
+    CallTry,
+    Conditional,
     Decl,
+    Document,
+    Gather,
+    HintsObject,
+    IOHints,
+    ReadSourceResult,
+    Scatter,
+    SourceComment,
     StructTypeDef,
     Task,
-    Call,
-    Scatter,
-    Conditional,
-    Gather,
     Workflow,
-    Document,
     WorkflowNode,
     WorkflowSection,
-    SourceComment,
-    ReadSourceResult,
 )
 
 SourcePosition = Error.SourcePosition
@@ -34,16 +42,17 @@ SourceNode = Error.SourceNode
 
 def load(
     uri: str,
-    path: Optional[List[str]] = None,
+    path: list[str] | None = None,
     check_quant: bool = True,
-    read_source: Optional[
-        Callable[[str, List[str], Optional[Document]], Awaitable["ReadSourceResult"]]
-    ] = None,
+    read_source: Callable[[str, list[str], Document | None], Awaitable["ReadSourceResult"]]
+    | None = None,
     import_max_depth: int = 10,
 ) -> Document:
     """
     Parse a WDL document given filename/URI, recursively descend into imported documents, then typecheck the tasks and
     workflow.
+
+    :param uri: filename/URI of the WDL document to load
 
     :param path: local filesystem directories to search for imports, in addition to the current working directory
 
@@ -79,11 +88,10 @@ def load(
 
 async def load_async(
     uri: str,
-    path: Optional[List[str]] = None,
+    path: list[str] | None = None,
     check_quant: bool = True,
-    read_source: Optional[
-        Callable[[str, List[str], Optional[Document]], Awaitable["ReadSourceResult"]]
-    ] = None,
+    read_source: Callable[[str, list[str], Document | None], Awaitable["ReadSourceResult"]]
+    | None = None,
     import_max_depth: int = 10,
 ) -> Document:
     """
@@ -101,7 +109,7 @@ async def load_async(
 
 
 async def read_source_default(
-    uri: str, path: List[str], importer: Optional[Document]
+    uri: str, path: list[str], importer: Document | None
 ) -> "ReadSourceResult":
     """
     Default async routine for the ``read_source`` parameter to :func:`load` and :func:`load_async`,
@@ -123,17 +131,17 @@ async def read_source_default(
     Callers may wish to override ``read_source`` with logic to download source code from network
     URIs, and for local filenames fall back to ``return await WDL.read_source_default(...)``.
 
-    Note: the synchronous :func:`load` merely calls :func:`load_async` on the current
-    ``asyncio.get_event_loop()`` and awaits the result.
+    Note: the synchronous :func:`load` merely runs :func:`load_async` in a new event loop (via
+    ``asyncio.run()``) and returns the result.
     """
     return await Tree.read_source_default(uri, path, importer)
 
 
-async def resolve_file_import(uri: str, path: List[str], importer: Optional[Document]) -> str:
+async def resolve_file_import(uri: str, path: list[str], importer: Document | None) -> str:
     """
     Exposes the logic by which :func:`read_source_default` resolves ``uri`` to the absolute path of
     an extant file. If ``uri`` is already an absolute path, it's normalized and returned. A
-    relative ``uri`` is resolved by first joining it to either, the directory of the importer
+    relative ``uri`` is resolved by first joining it to either the directory of the importer
     document (if any), or the process current working directory (otherwise). Failing that, it's
     searched in the ``path`` directories (in reverse order).
 
@@ -184,7 +192,7 @@ def copy_source(doc: Document, dir: str) -> str:
     return ans
 
 
-def parse_document(txt: str, version: Optional[str] = None, uri: str = "") -> Document:
+def parse_document(txt: str, version: str | None = None, uri: str = "") -> Document:
     """"""
     """
     Parse WDL document text into an abstract syntax tree. Doesn't descend into
@@ -201,7 +209,7 @@ def parse_document(txt: str, version: Optional[str] = None, uri: str = "") -> Do
     return doc
 
 
-def parse_expr(txt: str, version: Optional[str] = None) -> Expr.Base:
+def parse_expr(txt: str, version: str | None = None) -> Expr.Base:
     """"""
     """
     Parse an isolated WDL expression text into an abstract syntax tree
@@ -209,14 +217,38 @@ def parse_expr(txt: str, version: Optional[str] = None) -> Expr.Base:
     return _parser.parse_expr(txt, version)
 
 
-def parse_tasks(txt: str, version: Optional[str] = None) -> List[Task]:
+def parse_tasks(txt: str, version: str | None = None) -> list[Task]:
     return _parser.parse_tasks(txt, version)
 
 
+# Override values arrive as untyped JSON, with no declared WDL type to coerce a
+# structured value to. Without a fixed target type, its downstream behavior can't
+# be made predictable. Map literals make this worse by unifying member types
+# (coercing to String when members disagree) instead of preserving them. Reject
+# structured overrides until they can be given predictable semantics; see
+# chanzuckerberg/miniwdl#967.
+def _reject_override_objects(key: str, value_json: Any) -> None:
+    """
+    Reject an override value containing a JSON object at any depth.
+    """
+    stack = [value_json]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            raise Error.InputError(
+                f"override {key} contains a JSON object; overrides with objects as "
+                "values or nested in arrays aren't yet supported "
+                "(see chanzuckerberg/miniwdl#967). Declare compound values in the WDL "
+                "source instead."
+            )
+        if isinstance(item, list):
+            stack.extend(item)
+
+
 def values_from_json(
-    values_json: Dict[str, Any],
-    available: Union[Env.Bindings[Tree.Decl], Env.Bindings[Type.Base]],
-    required: Optional[Union[Env.Bindings[Tree.Decl], Env.Bindings[Type.Base]]] = None,
+    values_json: dict[str, Any],
+    available: Env.Bindings[Tree.Decl] | Env.Bindings[Type.Base],
+    required: Env.Bindings[Tree.Decl] | Env.Bindings[Type.Base] | None = None,
     namespace: str = "",
 ) -> Env.Bindings[Value.Base]:
     """
@@ -232,33 +264,25 @@ def values_from_json(
     if namespace and not namespace.endswith("."):
         namespace += "."
     ans: Env.Bindings[Value.Base] = Env.Bindings()
-    for key in values_json:
+    for key, value_json in values_json.items():
         if not key.startswith("#"):  # ignore "comments"
             key2 = key
             if namespace and key.startswith(namespace):
                 key2 = key[len(namespace) :]
 
             ty = None
+            is_override = False
             if key2 in available:
                 ty = available[key2]
             else:
                 key2parts = key2.split(".")
 
-                for override in (
-                    "requirements",
-                    "runtime",
+                if _find_override_namespace(
+                    key2parts, lambda placeholder: placeholder in available
                 ):
-                    runtime_idx = next(
-                        (i for i, term in enumerate(key2parts) if term == override),
-                        -1,
-                    )
-                    if (
-                        runtime_idx >= 0
-                        and len(key2parts) > (runtime_idx + 1)
-                        and ".".join(key2parts[:runtime_idx] + ["_" + override]) in available
-                    ):
-                        # allow arbitrary keys for runtime
-                        ty = Type.Any()
+                    # allow arbitrary keys under the override namespace
+                    ty = Type.Any()
+                    is_override = True
 
                 if (
                     not ty
@@ -278,17 +302,19 @@ def values_from_json(
                 ty = ty.type.copy(optional=True) if ty.expr else ty.type
 
             assert isinstance(ty, Type.Base)
+            if is_override:
+                _reject_override_objects(key, value_json)
             try:
-                v = Value.from_json(ty, values_json[key])
+                v = Value.from_json(ty, value_json)
                 try:
                     v.type.check(ty)
                 except Exception:
                     assert False  # just a sanity test of Value.from_json
                 ans = ans.bind(key2, v)
             except Error.InputError as exn:
-                raise Error.InputError(exn.args[0] + f" (in {key})").with_traceback(
-                    sys.exc_info()[2]
-                )
+                # note the input this value came from, as the root of any path noted within it
+                Error._extend_value_path(exn, key)
+                raise
     if required:
         missing = required.subtract(ans)
         if missing:
@@ -298,10 +324,45 @@ def values_from_json(
     return ans
 
 
+def _reject_dotted_hint_override(name: str) -> None:
+    # The WDL specification doesn't settle how an override of a value within a
+    # hint combines with the declared hint, so miniwdl doesn't commit to a
+    # reading yet; see chanzuckerberg/miniwdl#967.
+    if "." in name:
+        raise Error.InputError(
+            f"unsupported hint override '{name}': hint overrides address"
+            " top-level hint keys only; overriding a value within a hint is"
+            " not supported yet (see chanzuckerberg/miniwdl#967)"
+        )
+
+
+def _find_override_namespace(
+    key_parts: list[str], placeholder_exists: Callable[[str], bool]
+) -> tuple[str, int] | None:
+    # Find a requirements/runtime/hints override namespace within a dotted
+    # input key (e.g. "hints" in "wf.task.hints.max_cpu"): return the
+    # namespace and its index in key_parts, provided the key prefix before
+    # it, suffixed with the corresponding placeholder name ("_requirements",
+    # "_runtime", or "_hints"), names an available input (see
+    # Task.available_inputs). Used when parsing launch inputs, which may
+    # supply arbitrary keys under these namespaces.
+    for override in ("requirements", "runtime", "hints"):
+        idx = next((i for i, term in enumerate(key_parts) if term == override), -1)
+        if (
+            idx >= 0
+            and len(key_parts) > idx + 1
+            and placeholder_exists(".".join(key_parts[:idx] + ["_" + override]))
+        ):
+            if override == "hints":
+                _reject_dotted_hint_override(".".join(key_parts[idx + 1 :]))
+            return (override, idx)
+    return None
+
+
 def values_to_json(
-    values_env: Union[Env.Bindings[Value.Base], Env.Bindings[Tree.Decl], Env.Bindings[Type.Base]],
+    values_env: Env.Bindings[Value.Base] | Env.Bindings[Tree.Decl] | Env.Bindings[Type.Base],
     namespace: str = "",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Convert a ``WDL.Env.Bindings[WDL.Value.Base]`` to a dict which ``json.dumps`` to
     Cromwell-style JSON.

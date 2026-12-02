@@ -615,7 +615,31 @@ task compare_md5sum {
         }
         """
         task = WDL.parse_tasks(txt, version="1.2")[0]
-        # TODO: test AST repr when implemented
+        self.assertEqual(set(task.hints), {"short_task", "inputs"})
+        short_task = task.hints["short_task"]
+        self.assertIsInstance(short_task, WDL.Expr.Boolean)
+        self.assertTrue(short_task.value)
+        inputs = task.hints["inputs"]
+        self.assertIsInstance(inputs, WDL.Tree.IOHints)
+        self.assertEqual(inputs.kind, "input")
+        files_hints = inputs.values["files"]
+        self.assertIsInstance(files_hints, WDL.Tree.HintsObject)
+        loc_opt = files_hints.values["localization_optional"]
+        self.assertIsInstance(loc_opt, WDL.Expr.Boolean)
+        self.assertTrue(loc_opt.value)
+        self.assertIsNotNone(task.hints_section_pos)
+
+        txt = """
+        task t {
+            command <<< true >>>
+            hints {
+                short_task: true,
+                short_task: false
+            }
+        }
+        """
+        with self.assertRaises(WDL.Error.MultipleDefinitions):
+            WDL.parse_tasks(txt, version="1.2")
 
         txt = """
         task t {
@@ -1898,6 +1922,59 @@ class TestCycleDetection(unittest.TestCase):
         with self.assertRaises(WDL.Error.CircularDependencies):
             doc.typecheck()
 
+    def test_message_names_node(self):
+        # the error message must name a node involved in the cycle, for both
+        # the task declaration graph and the workflow graph checks
+        doc = WDL.parse_document(
+            r"""
+            version 1.0
+            task cyclic {
+                input {
+                    Int i
+                }
+                Int alpha = i + beta
+                Int beta = i - alpha
+
+                command{}
+            }
+            """
+        )
+        with self.assertRaises(WDL.Error.CircularDependencies) as ctx:
+            doc.typecheck()
+        self.assertRegex(str(ctx.exception), r"^circular dependencies involving (alpha|beta)$")
+
+        add = r"""
+        task add {
+            input {
+                Int lhs
+                Int rhs
+            }
+
+            command{}
+
+            output {
+                Int z = lhs + rhs
+            }
+        }
+        """
+        doc = WDL.parse_document(
+            r"""
+            version 1.0
+            workflow cyclic {
+                input {
+                    Int cycle_start = add.z
+                }
+                call add { input: lhs = 0, rhs = cycle_start }
+            }
+            """
+            + add
+        )
+        with self.assertRaises(WDL.Error.CircularDependencies) as ctx:
+            doc.typecheck()
+        self.assertRegex(
+            str(ctx.exception), r"^circular dependencies involving (cycle_start|add)$"
+        )
+
     def test_workflow(self):
         add = r"""
         task add {
@@ -2642,7 +2719,7 @@ class TestStruct(unittest.TestCase):
             self.assertTrue(isinstance(ctx.exception.exceptions[i], WDL.Error.StaticTypeMismatch))
         self.assertEqual(str(ctx.exception.exceptions[1]),
             "Expected Person instead of object(age : Boolean, name : String);"
-            " type mismatch using Boolean to initialize Int age member of struct Person")
+            " type mismatch using 'Boolean' to initialize 'Int' member 'age' of struct 'Person'")
 
         doc = r"""
         version 1.0
@@ -2707,7 +2784,53 @@ class TestStruct(unittest.TestCase):
         """
         doc = WDL.parse_document(doc)
         doc.typecheck()
-        # TODO: check hints AST once implemented
+        self.assertEqual(set(doc.workflow.hints), {"allow_nested_inputs"})
+        allow_ni = doc.workflow.hints["allow_nested_inputs"]
+        self.assertIsInstance(allow_ni, WDL.Expr.Boolean)
+        self.assertTrue(allow_ni.value)
+        self.assertIsNotNone(doc.workflow.hints_section_pos)
+
+        doc = r"""version 1.2
+        workflow w {
+            input {
+                Array[String] names
+            }
+            hints {
+                allow_nested_inputs: true
+                labels: {"team": "genomics", "priority": 3}
+                retry_backoff_sec: [1, 2, 4]
+            }
+        }
+        """
+        doc = WDL.parse_document(doc)
+        doc.typecheck()
+        hints = doc.workflow.hints
+        self.assertEqual(set(hints), {"allow_nested_inputs", "labels", "retry_backoff_sec"})
+        self.assertIsInstance(hints["allow_nested_inputs"], WDL.Expr.Boolean)
+        self.assertTrue(hints["allow_nested_inputs"].value)
+        labels = hints["labels"]
+        self.assertIsInstance(labels, WDL.Expr.Map)
+        self.assertEqual(
+            {k.literal.value: v.literal.value for k, v in labels.items},
+            {"team": "genomics", "priority": 3},
+        )
+        backoff = hints["retry_backoff_sec"]
+        self.assertIsInstance(backoff, WDL.Expr.Array)
+        self.assertEqual([item.value for item in backoff.items], [1, 2, 4])
+
+        # workflow hint values must be literals; expressions are not allowed
+        doc = r"""version 1.2
+        workflow w {
+            input {
+                Array[String] names
+            }
+            hints {
+                allow_nested_inputs: length(names) > 0
+            }
+        }
+        """
+        with self.assertRaises(WDL.Error.ValidationError):
+            WDL.parse_document(doc).typecheck()
 
         doc = r"""version 1.2
         workflow w {

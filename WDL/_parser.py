@@ -1,19 +1,21 @@
 import inspect
 import threading
-import regex
-from typing import List, Optional, Set, Tuple, Any, Union
+from typing import Any
+
 import lark
-from .Error import SourcePosition
-from . import Error, Tree, Type, Expr, _grammar
+import regex
+
+from . import Error, Expr, Tree, Type, _grammar
 from ._util import WDLVersion, wdl_version_geq
+from .Error import SourcePosition
 
 # memoize Lark parsers constructed for version & start symbol
-_lark_cache = {}
-_lark_comments_buffer: List[lark.Token] = []
+_lark_cache: dict[tuple[str, str], lark.Lark] = {}
+_lark_comments_buffer: list[lark.Token] = []
 _lark_lock = threading.Lock()
 
 
-def parse(grammar: str, txt: str, start: str) -> Tuple[lark.Tree, List[lark.Token]]:
+def parse(grammar: str, txt: str, start: str) -> tuple[lark.Tree, list[lark.Token]]:
     with _lark_lock:
         assert not _lark_comments_buffer
         try:
@@ -43,6 +45,20 @@ def to_int(x):
 
 def to_float(x):
     return float(x)
+
+
+def _validate_workflow_hint_blocks(node: Tree.HintValue) -> None:
+    # Reject input/output blocks in a workflow hints section (they're only
+    # meaningful for tasks). The spec's literal-values rule for workflow hints
+    # is enforced in Workflow.typecheck (WDL.Tree), not here.
+    if isinstance(node, Tree.HintsObject):
+        for v in node.values.values():
+            _validate_workflow_hint_blocks(v)
+        return
+    if isinstance(node, Tree.IOHints):
+        raise Error.ValidationError(
+            node.pos, "input/output blocks are not allowed in workflow hints"
+        )
 
 
 class _SourcePositionTransformerMixin:
@@ -87,7 +103,7 @@ class _ExprTransformer(_SourcePositionTransformerMixin, lark.Transformer):
         return Expr.Float(self._sp(meta), to_float(items[0]))
 
     def string(self, meta, items) -> Expr.Base:
-        parts: List[Union[str, Expr.Placeholder]] = []
+        parts: list[str | Expr.Placeholder] = []
         for item in items:
             if isinstance(item, Expr.Placeholder):
                 parts.append(item)
@@ -214,19 +230,19 @@ for op in [
 class _DocTransformer(_ExprTransformer):
     # pylint: disable=no-self-use,unused-argument
 
-    _keywords: Set[str]
+    _keywords: set[str]
     _source_text: str
-    _comments: List[lark.Token]
-    _version: Optional[str]
-    _declared_version: Optional[str]
+    _comments: list[lark.Token]
+    _version: str | None
+    _declared_version: str | None
 
     def __init__(
         self,
         source_text: str,
-        keywords: Set[str],
-        comments: List[lark.Token],
+        keywords: set[str],
+        comments: list[lark.Token],
         version: str,
-        declared_version: Optional[str],
+        declared_version: str | None,
         *args,
         **kwargs,
     ):
@@ -241,7 +257,7 @@ class _DocTransformer(_ExprTransformer):
         if name in self._keywords and not (allow_task and name == "task"):
             assert self._version is not None
             raise Error.SyntaxError(
-                pos, "unexpected keyword {}".format(name), self._version, self._declared_version
+                pos, f"unexpected keyword {name}", self._version, self._declared_version
             )
 
     def object_kv(self, meta, items):
@@ -274,13 +290,13 @@ class _DocTransformer(_ExprTransformer):
         return ans
 
     def optional(self, meta, items):
-        return set(["optional"])
+        return {"optional"}
 
     def nonempty(self, meta, items):
-        return set(["nonempty"])
+        return {"nonempty"}
 
     def optional_nonempty(self, meta, items):
-        return set(["optional", "nonempty"])
+        return {"optional", "nonempty"}
 
     def type(self, meta, items):
         quantifiers = set()
@@ -292,7 +308,7 @@ class _DocTransformer(_ExprTransformer):
         if items[0].value == "Array":
             if not param or param2:
                 raise Error.InvalidType(self._sp(meta), "Array must have one type parameter")
-            if quantifiers - set(["optional", "nonempty"]):
+            if quantifiers - {"optional", "nonempty"}:
                 raise Error.ValidationError(self._sp(meta), "invalid type quantifier(s) for Array")
             ans = Type.Array(param, "optional" in quantifiers, "nonempty" in quantifiers)
             ans.pos = self._sp(meta)
@@ -379,7 +395,7 @@ class _DocTransformer(_ExprTransformer):
         return (items[0].value, items[1])
 
     def meta_object(self, meta, items):
-        d = dict()
+        d = {}
         for k, v in items:
             if k in d:
                 raise Error.MultipleDefinitions(self._sp(meta), "duplicate keys in meta object")
@@ -392,7 +408,7 @@ class _DocTransformer(_ExprTransformer):
     def meta_section(self, meta, items):
         kind = items[0].value
         assert kind in ["meta", "parameter_meta"]
-        d = dict()
+        d = {}
         d[kind] = items[1]
         return d
 
@@ -400,9 +416,9 @@ class _DocTransformer(_ExprTransformer):
         return (items[0].value, items[1])
 
     def runtime_section(self, meta, items):
-        d = dict()
+        d = {}
         for k, v in items:
-            # TODO: restore duplicate check, cf. https://github.com/gatk-workflows/five-dollar-genome-analysis-pipeline/blob/89f11befc13abae97ab8fb1b457731f390c8728d/tasks_pipelines/qc.wdl#L288  # noqa
+            # TODO: restore duplicate check, cf. https://github.com/gatk-workflows/five-dollar-genome-analysis-pipeline/blob/89f11befc13abae97ab8fb1b457731f390c8728d/tasks_pipelines/qc.wdl#L288
             # if k in d:
             #    raise Error.MultipleDefinitions(self._sp(meta), "duplicate keys in runtime section")
             d[k] = v
@@ -413,7 +429,7 @@ class _DocTransformer(_ExprTransformer):
         }
 
     def requirements_section(self, meta, items):
-        d = dict()
+        d = {}
         assert all(isinstance(item, tuple) and len(item) == 2 for item in items)
         for k, v in items:
             if k in d:
@@ -426,6 +442,46 @@ class _DocTransformer(_ExprTransformer):
             "runtime_section_name": "requirements",
             "runtime_section_pos": self._sp(meta),
         }
+
+    def hint_kv(self, meta, items):
+        return (items[0].value, items[1])
+
+    def io_hint_kv(self, meta, items):
+        # items: one or more CNAME tokens forming the (possibly dotted) key,
+        # followed by the value; retain the key's source position so that
+        # validation errors can point at the key (Tree._validate_io_hints)
+        key_toks = items[:-1]
+        key_pos = SourcePosition(
+            uri=self.uri,
+            abspath=self.abspath,
+            line=key_toks[0].line,
+            column=key_toks[0].column,
+            end_line=key_toks[-1].end_line,
+            end_column=key_toks[-1].end_column,
+        )
+        return (".".join(tok.value for tok in key_toks), key_pos, items[-1])
+
+    def io_hint(self, meta, items):
+        # the !io_hint grammar rule puts the kind token first
+        kind = items[0].value
+        d = {}
+        key_pos = {}
+        for k, kpos, v in (item for item in items if isinstance(item, tuple)):
+            if k in d:
+                raise Error.MultipleDefinitions(
+                    self._sp(meta), "duplicate keys in hints input/output block"
+                )
+            d[k] = v
+            key_pos[k] = kpos
+        return Tree.IOHints(self._sp(meta), kind, d, key_pos)
+
+    def hints_object(self, meta, items):
+        d = {}
+        for k, v in items:
+            if k in d:
+                raise Error.MultipleDefinitions(self._sp(meta), "duplicate keys in hints object")
+            d[k] = v
+        return Tree.HintsObject(self._sp(meta), d)
 
     def hints_section(self, meta, items):
         return {"hints": items[0]}
@@ -450,7 +506,8 @@ class _DocTransformer(_ExprTransformer):
                 assert "name" not in d
                 d["name"] = item.value
         self._check_keyword(self._sp(meta), d["name"])
-        # TODO: discarding d["hints"] for now (AST repr to be designed)
+        hints_obj = d.get("hints", None)
+        assert hints_obj is None or isinstance(hints_obj, Tree.HintsObject)
         return Tree.Task(
             self._sp(meta),
             d["name"],
@@ -463,12 +520,14 @@ class _DocTransformer(_ExprTransformer):
             d.get("meta", {}),
             d.get("runtime_section_name", None),
             d.get("runtime_section_pos", None),
+            hints=(hints_obj.values if hints_obj is not None else None),
+            hints_section_pos=(hints_obj.pos if hints_obj is not None else None),
         )
 
     def tasks(self, meta, items):
         return items
 
-    def namespaced_ident(self, meta, items) -> List[str]:
+    def namespaced_ident(self, meta, items) -> list[str]:
         assert items
         return [item.value for item in items]
 
@@ -481,7 +540,7 @@ class _DocTransformer(_ExprTransformer):
         return "input:"
 
     def call_inputs(self, meta, items):
-        d = dict()
+        d = {}
         if items:
             input_colon = False
             if isinstance(items[0], str) and items[0] == "input:":
@@ -511,12 +570,12 @@ class _DocTransformer(_ExprTransformer):
             i += 1
         assert i == len(items) or isinstance(items[i], dict)
         return Tree.Call(
-            self._sp(meta), items[0], None, items[i] if i < len(items) else dict(), after=after
+            self._sp(meta), items[0], None, items[i] if i < len(items) else {}, after=after
         )
 
     def call_as(self, meta, items):
         self._check_keyword(self._sp(meta), items[1].value)
-        after = list()
+        after = []
         i = 2
         while i < len(items):
             if isinstance(items[i], lark.Token):
@@ -529,7 +588,54 @@ class _DocTransformer(_ExprTransformer):
             self._sp(meta),
             items[0],
             items[1].value,
-            items[i] if i < len(items) else dict(),
+            items[i] if i < len(items) else {},
+            after=after,
+        )
+
+    def call_try(self, meta, items):
+        if self._version != "development":
+            raise Error.SyntaxError(
+                self._sp(meta),
+                "call? is only supported with version development",
+                self._version,
+                self._declared_version,
+            )
+        after = []
+        i = 1
+        while i < len(items):
+            if isinstance(items[i], lark.Token):
+                after.append(items[i].value)
+            else:
+                break
+            i += 1
+        assert i == len(items) or isinstance(items[i], dict)
+        return Tree.CallTry(
+            self._sp(meta), items[0], None, items[i] if i < len(items) else {}, after=after
+        )
+
+    def call_try_as(self, meta, items):
+        if self._version != "development":
+            raise Error.SyntaxError(
+                self._sp(meta),
+                "call? is only supported with version development",
+                self._version,
+                self._declared_version,
+            )
+        self._check_keyword(self._sp(meta), items[1].value)
+        after = []
+        i = 2
+        while i < len(items):
+            if isinstance(items[i], lark.Token):
+                after.append(items[i].value)
+            else:
+                break
+            i += 1
+        assert i == len(items) or isinstance(items[i], dict)
+        return Tree.CallTry(
+            self._sp(meta),
+            items[0],
+            items[1].value,
+            items[i] if i < len(items) else {},
             after=after,
         )
 
@@ -602,17 +708,25 @@ class _DocTransformer(_ExprTransformer):
             else:
                 assert False
         self._check_keyword(self._sp(meta), items[0].value)
-        # TODO: discarding hints_section for now (AST repr to be designed)
+        wf_hints: dict[str, Tree.HintValue] = {}
+        wf_hints_pos = None
+        if hints_section is not None:
+            assert isinstance(hints_section, Tree.HintsObject)
+            _validate_workflow_hint_blocks(hints_section)
+            wf_hints = hints_section.values
+            wf_hints_pos = hints_section.pos
         return Tree.Workflow(
             self._sp(meta),
             items[0].value,
             inputs,
             elements,
             outputs,
-            parameter_meta or dict(),
-            meta_section or dict(),
+            parameter_meta or {},
+            meta_section or {},
             output_idents,
             output_idents_pos,
+            hints=wf_hints,
+            hints_section_pos=wf_hints_pos,
         )
 
     def struct(self, meta, items):
@@ -736,7 +850,7 @@ for _klass in [_ExprTransformer, _DocTransformer]:
             setattr(_klass, name, lark.v_args(meta=True)(method))
 
 
-def parse_expr(txt: str, version: Optional[str] = None) -> Expr.Base:
+def parse_expr(txt: str, version: str | None = None) -> Expr.Base:
     version = version or "1.0"
     try:
         xformer = _ExprTransformer()
@@ -771,7 +885,7 @@ def _parse_doctransformer(
     terminal: str,
     txt: str,
     version: str,
-    declared_version: Optional[str] = None,
+    declared_version: str | None = None,
     uri: str = "",
     abspath: str = "",
 ) -> Any:
@@ -821,16 +935,16 @@ def _parse_doctransformer(
         raise exn2 from None
 
 
-def parse_tasks(txt: str, version: Optional[str] = None) -> List[Tree.Task]:
+def parse_tasks(txt: str, version: str | None = None) -> list[Tree.Task]:
     return _parse_doctransformer("tasks", txt, version or "draft-2")
 
 
-def parse_bound_decl(txt: str, version: Optional[str] = None) -> Tree.Decl:
+def parse_bound_decl(txt: str, version: str | None = None) -> Tree.Decl:
     return _parse_doctransformer("bound_decl", txt, version or "draft-2")
 
 
 def parse_document(
-    txt: str, version: Optional[str] = None, uri: str = "", abspath: str = ""
+    txt: str, version: str | None = None, uri: str = "", abspath: str = ""
 ) -> Tree.Document:
     npos = SourcePosition(uri=uri, abspath=abspath, line=0, column=0, end_line=0, end_column=0)
     if not txt.strip():

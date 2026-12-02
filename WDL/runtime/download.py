@@ -16,18 +16,22 @@ The Python context manager itself might be used to obtain and manage the lifetim
 security credentials.
 """
 
-import os
-import logging
-import traceback
-import tempfile
 import hashlib
+import logging
+import os
 import shlex
+import tempfile
+import traceback
+from collections.abc import Callable, Generator
 from contextlib import ExitStack
-from typing import Optional, Generator, Dict, Any, Tuple, Callable
+from typing import Any
+from urllib.parse import urlparse
+
+from .._util import StructuredLogMessage as _
+from .._util import compose_coroutines
 from . import config
 from .cache import CallCache
-from .._util import compose_coroutines
-from .._util import StructuredLogMessage as _
+from .error import error_json
 
 
 def _load(cfg: config.Loader):
@@ -53,7 +57,7 @@ def _load(cfg: config.Loader):
 
 def _downloader(
     cfg: config.Loader, uri: str, directory: bool = False
-) -> Optional[Callable[..., Generator[Dict[str, Any], Dict[str, Any], None]]]:
+) -> Callable[..., Generator[dict[str, Any], dict[str, Any], None]] | None:
     _load(cfg)
     colon = uri.find(":")
     if colon <= 0:
@@ -62,7 +66,7 @@ def _downloader(
     return getattr(cfg, "_downloaders")[1 if directory else 0].get(scheme, None)
 
 
-def able(cfg: config.Loader, uri: Optional[str], directory: bool = False) -> bool:
+def able(cfg: config.Loader, uri: str | None, directory: bool = False) -> bool:
     """
     Returns True if uri appears to be a URI we know how to download
     """
@@ -79,9 +83,19 @@ def run(
     useful in particular.
     """
 
-    from .error import RunFailed, DownloadFailed, Terminated, error_json
+    from .. import Walker, parse_document, values_from_json, values_to_json
+    from .error import DownloadFailed, RunFailed, Terminated
     from .task import run_local_task
-    from .. import parse_document, values_from_json, values_to_json, Walker
+
+    # reject URIs whose final path segment is "." or "..": they cannot name a
+    # downloadable file or directory, and ".." would escape the download directory
+    if urlparse(uri).path.rstrip("/").split("/")[-1] in (".", ".."):
+        raise DownloadFailed(uri, f"download URI path ends with '.' or '..': {uri}")
+    # directory downloaders derive their name from the raw URI, so for directory
+    # downloads also reject a '.' or '..' final segment carried by a query or
+    # fragment suffix, which the parsed-path check does not see
+    if directory and os.path.basename(uri.removesuffix("/")) in (".", ".."):
+        raise DownloadFailed(uri, f"download URI ends with '.' or '..': {uri}")
 
     gen = _downloader(cfg, uri, directory=directory)
     assert gen
@@ -130,7 +144,7 @@ def run_cached(
     run_dir: str,
     directory: bool = False,
     **kwargs,
-) -> Tuple[bool, str]:
+) -> tuple[bool, str]:
     """
     Cached download logic: returns the file from the cache if available; otherwise, runs the
     download and puts it into the cache before returning
@@ -171,7 +185,7 @@ def run_cached(
 
 def aria2c_downloader(
     cfg: config.Loader, logger: logging.Logger, uri: str, **kwargs
-) -> Generator[Dict[str, Any], Dict[str, Any], None]:
+) -> Generator[dict[str, Any], dict[str, Any], None]:
     wdl = r"""
     task aria2c {
         input {
@@ -204,8 +218,8 @@ def aria2c_downloader(
 
 def awscli_downloader(
     cfg: config.Loader, logger: logging.Logger, uri: str, **kwargs
-) -> Generator[Dict[str, Any], Dict[str, Any], None]:
-    inputs: Dict[str, Any] = {"uri": uri, "docker": cfg["download_awscli"]["docker"]}
+) -> Generator[dict[str, Any], dict[str, Any], None]:
+    inputs: dict[str, Any] = {"uri": uri, "docker": cfg["download_awscli"]["docker"]}
     with ExitStack() as cleanup:
         inputs["aws_credentials"] = prepare_aws_credentials(cfg, logger, cleanup)
 
@@ -253,8 +267,8 @@ def awscli_downloader(
 
 def awscli_directory_downloader(
     cfg: config.Loader, logger: logging.Logger, uri: str, **kwargs
-) -> Generator[Dict[str, Any], Dict[str, Any], None]:
-    inputs: Dict[str, Any] = {"uri": uri, "docker": cfg["download_awscli"]["docker"]}
+) -> Generator[dict[str, Any], dict[str, Any], None]:
+    inputs: dict[str, Any] = {"uri": uri, "docker": cfg["download_awscli"]["docker"]}
     with ExitStack() as cleanup:
         inputs["aws_credentials"] = prepare_aws_credentials(cfg, logger, cleanup)
 
@@ -302,9 +316,25 @@ def awscli_directory_downloader(
     yield recv
 
 
+def _detect_nonaws_s3_endpoint_url(session: Any) -> str | None:
+    """
+    Given a boto3 session, detect an S3 endpoint URL configured on the miniwdl host (e.g.
+    endpoint_url in ~/.aws/config) for S3-compatible storage on a non-AWS endpoint.
+
+    Returns None if the session resolves to AWS S3 itself, in which case we leave the endpoint unset
+    for awscli in the downloader task, letting it resolve the appropriate regional endpoint for each
+    bucket (which an explicit endpoint URL would override).
+    """
+    endpoint_url = session.client("s3").meta.endpoint_url
+    hostname = urlparse(endpoint_url).hostname if endpoint_url else None
+    if not hostname or hostname.endswith((".amazonaws.com", ".amazonaws.com.cn")):
+        return None
+    return endpoint_url
+
+
 def prepare_aws_credentials(
     cfg: config.Loader, logger: logging.Logger, cleanup: ExitStack
-) -> Optional[str]:
+) -> str | None:
     host_aws_credentials = {}
     if "AWS_EC2_METADATA_DISABLED" in os.environ:
         # https://github.com/aws/aws-cli/issues/5623
@@ -314,12 +344,36 @@ def prepare_aws_credentials(
         import boto3  # type: ignore
 
         try:
-            b3creds = boto3.session.Session().get_credentials()
-            host_aws_credentials["AWS_ACCESS_KEY_ID"] = b3creds.access_key
-            host_aws_credentials["AWS_SECRET_ACCESS_KEY"] = b3creds.secret_key
-            host_aws_credentials["AWS_SESSION_TOKEN"] = b3creds.token
-        except Exception:
-            pass
+            session = boto3.session.Session()
+            b3creds = session.get_credentials()
+
+            if b3creds:
+                host_aws_credentials["AWS_ACCESS_KEY_ID"] = b3creds.access_key
+                host_aws_credentials["AWS_SECRET_ACCESS_KEY"] = b3creds.secret_key
+                host_aws_credentials["AWS_SESSION_TOKEN"] = b3creds.token
+
+            # the endpoint is orthogonal to the credentials: propagate it even without any, so that
+            # the downloader's --no-sign-request retry can still reach public objects there
+            s3_endpoint_url = _detect_nonaws_s3_endpoint_url(session)
+            if s3_endpoint_url:
+                host_aws_credentials["AWS_ENDPOINT_URL_S3"] = s3_endpoint_url
+                logger.getChild("awscli_downloader").info(
+                    _("detected non-AWS S3 endpoint", endpoint_url=s3_endpoint_url)
+                )
+
+            # likewise, propagate any region configured on the host session: awscli in the
+            # downloader task otherwise has no region at all (failing operations that require
+            # one) unless the bucket's region happens to match its built-in default resolution.
+            # Unlike an endpoint URL, a region doesn't pin resolution: awscli still follows
+            # S3's redirect to the bucket's actual region when they differ.
+            if session.region_name:
+                host_aws_credentials["AWS_DEFAULT_REGION"] = session.region_name
+        except Exception as exn:
+            # best-effort: the run may still succeed using public S3 URIs, for which the downloader
+            # falls back to --no-sign-request
+            downloader_logger = logger.getChild("awscli_downloader")
+            downloader_logger.debug(traceback.format_exc())
+            downloader_logger.warning(_("unable to load host AWS credentials", **error_json(exn)))
 
     if host_aws_credentials:
         # write credentials to temp file that'll self-destruct afterwards
@@ -327,8 +381,9 @@ def prepare_aws_credentials(
             "\n".join(f"export {k}={shlex.quote(v)}" for (k, v) in host_aws_credentials.items())
             + "\n"
         )
+        # file handle managed by the cleanup ExitStack (enter_context)
         aws_credentials_file = cleanup.enter_context(
-            tempfile.NamedTemporaryFile(
+            tempfile.NamedTemporaryFile(  # noqa: SIM115
                 prefix=hashlib.sha256(host_aws_credentials_str.encode()).hexdigest(),
                 delete=True,
                 mode="w",
@@ -337,7 +392,16 @@ def prepare_aws_credentials(
         print(host_aws_credentials_str, file=aws_credentials_file, flush=True)
         # make file group-readable to ensure it'll be usable if the docker image runs as non-root
         os.chmod(aws_credentials_file.name, os.stat(aws_credentials_file.name).st_mode | 0o40)
-        logger.getChild("awscli_downloader").info("loaded host AWS credentials")
+        logger.getChild("awscli_downloader").info(
+            _(
+                (
+                    "loaded host AWS credentials"
+                    if "AWS_ACCESS_KEY_ID" in host_aws_credentials
+                    else "no host AWS credentials loaded"
+                ),
+                task_environment=sorted(host_aws_credentials.keys()),
+            )
+        )
         return aws_credentials_file.name
     else:
         logger.getChild("awscli_downloader").info(
@@ -351,7 +415,7 @@ def prepare_aws_credentials(
 
 def gsutil_downloader(
     cfg: config.Loader, logger: logging.Logger, uri: str, **kwargs
-) -> Generator[Dict[str, Any], Dict[str, Any], None]:
+) -> Generator[dict[str, Any], dict[str, Any], None]:
     """
     Built-in downloader plugin for public gs:// URIs; registered by setup.cfg entry_points section
 
@@ -386,7 +450,7 @@ def gsutil_downloader(
 
 def gsutil_directory_downloader(
     cfg: config.Loader, logger: logging.Logger, uri: str, **kwargs
-) -> Generator[Dict[str, Any], Dict[str, Any], None]:
+) -> Generator[dict[str, Any], dict[str, Any], None]:
     """
     Built-in downloader plugin for public gs:// URIs; registered by setup.cfg entry_points section
 

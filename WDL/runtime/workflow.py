@@ -28,40 +28,57 @@ be launched. Scatter and Conditional sections may be nested, inducing a multi-le
 operations.
 """
 
+import json
 import logging
 import multiprocessing
 import os
-import json
-import signal
-import traceback
 import pickle
+import queue
+import signal
 import threading
+import traceback
+from collections.abc import Callable, Iterable
 from concurrent import futures
-from typing import Optional, List, Callable, Tuple, Dict, NamedTuple, Set, Union
 from contextlib import ExitStack
-from .. import Env, Value, Tree, Error
-from .task import run_local_task
+from typing import (
+    NamedTuple,
+)
+
+from .. import Env, Error, Tree, Value
+from .._util import (
+    LoggingFileHandler,
+    TerminationSignalFlag,
+    compose_coroutines,
+    pathsize,
+    provision_run_dir,
+    write_atomic,
+    write_values_json,
+)
+from .._util import StructuredLogMessage as _
+from . import _statusbar, config
 from ._io_helpers import (
     _add_downloadable_defaults,
     _warn_output_basename_collisions,
     link_outputs,
 )
-from .download import able as downloadable, run_cached as download
 from ._stdlib import WorkflowStdLib
 from ._workflow_state import StateMachine
-from .._util import (
-    write_atomic,
-    write_values_json,
-    provision_run_dir,
-    TerminationSignalFlag,
-    LoggingFileHandler,
-    compose_coroutines,
-    pathsize,
+from .cache import CallCache, CallCacheAddPaths, call_cache_key
+from .cache import new as new_call_cache
+from .download import able as downloadable
+from .download import run_cached as download
+from .error import (
+    CommandFailed,
+    DownloadFailed,
+    Interrupted,
+    OutputError,
+    RunFailed,
+    Terminated,
+    error_json,
 )
-from .._util import StructuredLogMessage as _
-from . import config, _statusbar
-from .cache import CallCache, CallCacheAddPaths, call_cache_key, new as new_call_cache
-from .error import RunFailed, Terminated, error_json
+from .task import _validate_hint_override_names, _without_hint_overrides, run_local_task
+
+_CallFuture = futures.Future[tuple[str, Env.Bindings[Value.Base]]]
 
 
 class WorkflowMainLoopResult(NamedTuple):
@@ -80,7 +97,7 @@ class _ThreadPools:
     _lock: threading.Lock
     _cleanup: ExitStack
     _task_pool: futures.ThreadPoolExecutor
-    _subworkflow_pools: List[futures.ThreadPoolExecutor]
+    _subworkflow_pools: list[futures.ThreadPoolExecutor]
     _subworkflow_concurrency: int
     _logger: logging.Logger
 
@@ -133,7 +150,7 @@ class _ThreadPools:
 def _download_workflow_input_files(
     cfg: config.Loader,
     logger: logging.Logger,
-    logger_prefix: List[str],
+    logger_prefix: list[str],
     run_dir: str,
     inputs: Env.Bindings[Value.Base],
     thread_pools: _ThreadPools,
@@ -146,9 +163,9 @@ def _download_workflow_input_files(
     """
 
     # scan inputs for URIs
-    uris: Set[Tuple[str, bool]] = set()
+    uris: set[tuple[str, bool]] = set()
 
-    def scan_uri(v: Union[Value.File, Value.Directory]) -> str:
+    def scan_uri(v: Value.File | Value.Directory) -> str:
         nonlocal uris
         directory = isinstance(v, Value.Directory)
         uri = v.value
@@ -165,9 +182,9 @@ def _download_workflow_input_files(
     download_concurrency = cfg.get_int("scheduler", "download_concurrency")
     if download_concurrency <= 0:
         download_concurrency = 999999
-    ops: Dict[futures.Future[Tuple[bool, str]], str] = {}
+    ops: dict[futures.Future[tuple[bool, str]], str] = {}
     incomplete = len(uris)
-    outstanding: Set[futures.Future[Tuple[bool, str]]] = set()
+    outstanding: set[futures.Future[tuple[bool, str]]] = set()
     downloaded_bytes = 0
     cached_hits = 0
     exn = None
@@ -235,18 +252,40 @@ def _download_workflow_input_files(
     )
 
 
+def _validate_workflow_hint_overrides(
+    workflow: Tree.Workflow, inputs: Env.Bindings[Value.Base]
+) -> None:
+    """
+    At workflow startup, validate the launch inputs' hint overrides against
+    the declared hints of each called task (recursing into subworkflows), so
+    a bad override is an input error before any task runs (see
+    _validate_hint_override_names in WDL.runtime.task).
+    """
+    for call in Tree._calls(workflow):
+        callee = call.callee
+        if callee is None:
+            continue
+        call_inputs = inputs.enter_namespace(call.name)
+        if isinstance(callee, Tree.Task):
+            override_names = [b.name for b in call_inputs.enter_namespace("hints")]
+            if override_names:
+                _validate_hint_override_names(callee.hints, override_names)
+        elif isinstance(callee, Tree.Workflow):
+            _validate_workflow_hint_overrides(callee, call_inputs)
+
+
 def run_local_workflow(
     cfg: config.Loader,
     workflow: Tree.Workflow,
     inputs: Env.Bindings[Value.Base],
-    run_id: Optional[str] = None,
-    run_dir: Optional[str] = None,
-    logger_prefix: Optional[List[str]] = None,
-    _thread_pools: Optional[_ThreadPools] = None,
-    _cache: Optional[CallCache] = None,
+    run_id: str | None = None,
+    run_dir: str | None = None,
+    logger_prefix: list[str] | None = None,
+    _thread_pools: _ThreadPools | None = None,
+    _cache: CallCache | None = None,
     _test_pickle: bool = False,
-    _run_id_stack: Optional[List[str]] = None,
-) -> Tuple[str, Env.Bindings[Value.Base]]:
+    _run_id_stack: list[str] | None = None,
+) -> tuple[str, Env.Bindings[Value.Base]]:
     """
     Run a workflow locally.
 
@@ -303,8 +342,12 @@ def run_local_workflow(
             cache.flock(logfile, exclusive=True)  # flock top-level workflow.log
         write_values_json(inputs, os.path.join(run_dir, "inputs.json"), namespace=workflow.name)
 
+        # reject unacceptable hint overrides for any called task, before
+        # running (or cache-serving) anything
+        _validate_workflow_hint_overrides(workflow, inputs)
+
         # query call cache
-        cache_inputs = inputs
+        cache_inputs = _without_hint_overrides(workflow.available_inputs, inputs)
         cache_key = call_cache_key(workflow.name, workflow.digest, cache_inputs)
         cached = cache.get(cache_key, cache_inputs, workflow.effective_outputs)
         if cached is not None:
@@ -336,7 +379,8 @@ def run_local_workflow(
         # if we're the top-level workflow, provision thread pools
         if not _thread_pools:
             # delayed heavy imports -- load .task_container now to work around python issue41567
-            import importlib_metadata
+            from importlib import metadata as importlib_metadata
+
             from .task_container import new as _new_task_container  # noqa: F401
 
             assert not _run_id_stack
@@ -393,17 +437,18 @@ def _workflow_main_loop(
     cfg: config.Loader,
     workflow: Tree.Workflow,
     inputs: Env.Bindings[Value.Base],
-    run_id_stack: List[str],
+    run_id_stack: list[str],
     run_dir: str,
     logger: logging.Logger,
-    logger_id: List[str],
+    logger_id: list[str],
     thread_pools: _ThreadPools,
     cache: CallCache,
     terminating: Callable[[], bool],
     _test_pickle: bool,
 ) -> WorkflowMainLoopResult:
     assert isinstance(cfg, config.Loader)
-    call_futures = {}
+    call_futures: dict[_CallFuture, tuple[str, str]] = {}
+    completed_futures: queue.SimpleQueue[_CallFuture] = queue.SimpleQueue()
     try:
         # start plugin coroutines and process inputs through them
         with compose_coroutines(
@@ -433,13 +478,14 @@ def _workflow_main_loop(
 
             # run workflow state machine to completion
             state = StateMachine(".".join(logger_id), run_dir, workflow, inputs)
+            stdlib = WorkflowStdLib(cfg, workflow.effective_wdl_version, state, cache)
             while state.outputs is None:
                 if _test_pickle:
                     state = pickle.loads(pickle.dumps(state))
+                    stdlib = WorkflowStdLib(cfg, workflow.effective_wdl_version, state, cache)
                 if terminating():
                     raise Terminated()
                 # schedule all runnable calls
-                stdlib = WorkflowStdLib(cfg, workflow.effective_wdl_version, state, cache)
                 next_call = state.step(cfg, stdlib)
                 while next_call:
                     call_dir = os.path.join(run_dir, next_call.id)
@@ -473,18 +519,24 @@ def _workflow_main_loop(
                         next_call.callee.name, next_call.callee.digest, next_call.inputs
                     )
                     call_futures[future] = (next_call.id, child_key)
+                    future.add_done_callback(completed_futures.put)
                     next_call = state.step(cfg, stdlib)
                 # no more calls to launch right now; wait for an outstanding call to finish
-                future = next(futures.as_completed(call_futures), None)
-                if future:
-                    __, outputs = future.result()
-                    call_id, child_key = call_futures[future]
+                while call_futures:
+                    future = completed_futures.get()
+                    call_info = call_futures.pop(future, None)
+                    if call_info is None:
+                        continue
+                    call_id, child_key = call_info
+                    call_node = state.jobs[call_id].node
+                    assert isinstance(call_node, Tree.Call)
+                    outputs = _resolve_call_future_outputs(future, call_id, call_node, logger)
                     # Fold child task/subworkflow add_paths into the parent workflow add_paths.
                     # This makes a workflow cache hit sensitive to source-relative paths used
                     # inside its calls, even when the parent workflow doesn't read those files.
                     state.cache_add_paths.update(cache.get_add_paths(child_key))
                     state.call_finished(call_id, outputs)
-                    call_futures.pop(future)
+                    break
                 else:
                     assert state.outputs is not None
 
@@ -549,3 +601,71 @@ def _workflow_main_loop(
         for key in call_futures:
             key.cancel()
         raise wrapper from exn
+
+
+def _resolve_call_future_outputs(
+    future: futures.Future, call_id: str, call_node: Tree.Call, logger: logging.Logger
+) -> Env.Bindings[Value.Base]:
+    """Return the completed call's outputs, or null outputs for tolerated ``call?`` failures.
+
+    Ordinary calls and non-tolerated ``call?`` failures propagate their exception unchanged. When a
+    ``CallTry`` fails for an execution-layer reason classified by ``_tolerated_call_failure``, log
+    the root tolerated error and synthesize null bindings for all callee outputs so the workflow can
+    proceed.
+    """
+    try:
+        __, outputs = future.result()
+        return outputs
+    except Exception as exn:
+        if not isinstance(call_node, Tree.CallTry):
+            raise
+        tol_err = _tolerated_call_failure(exn)
+        if not tol_err:
+            raise
+        logger.warning(
+            _(
+                "call? tolerated failure",
+                job=call_id,
+                error=tol_err.__class__.__name__,
+                message=str(tol_err),
+                dir=getattr(exn, "run_dir", None),
+            )
+        )
+        return _null_call_outputs(call_node)
+
+
+def _exception_chain(exn: BaseException) -> Iterable[BaseException]:
+    visited = set()
+    while exn and id(exn) not in visited:
+        visited.add(id(exn))
+        yield exn
+        exn = exn.__cause__ or exn.__context__  # type: ignore
+
+
+def _tolerated_call_failure(exn: BaseException) -> BaseException | None:
+    """Classify failures that a ``call?`` can downgrade to null outputs.
+
+    These are failures from running, downloading inputs for, or scheduling the callee, including
+    the same failures wrapped through nested subworkflow ``RunFailed`` exceptions. WDL logic errors
+    stay fatal because they indicate invalid expressions, invalid inputs, or invalid outputs rather
+    than an unsuccessful attempt to execute the call. Returns the most relevant cause to log when
+    the failure is tolerated, or ``None`` when the failure must propagate.
+    """
+    for cause in _exception_chain(exn):
+        if isinstance(cause, (Error.EvalError, Error.InputError, OutputError, Terminated)):
+            return None
+        if isinstance(cause, (CommandFailed, DownloadFailed, Interrupted)):
+            return cause
+        if isinstance(cause, Error.RuntimeError) and not isinstance(cause, RunFailed):
+            return cause
+        if cause.__class__.__name__ == "BuildError":
+            return cause
+    return None
+
+
+def _null_call_outputs(call_node: Tree.Call) -> Env.Bindings[Value.Base]:
+    ans: Env.Bindings[Value.Base] = Env.Bindings()
+    assert call_node.callee
+    for outp in reversed(list(call_node.callee.effective_outputs)):
+        ans = ans.bind(outp.name, Value.Null())
+    return ans

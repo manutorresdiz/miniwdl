@@ -9,30 +9,27 @@ can be abbreviated ``WDL.Document``.
 .. inheritance-diagram:: WDL.Tree
 """
 
-import os
-import errno
-import itertools
 import asyncio
-import hashlib
 import base64
+import errno
+import hashlib
+import itertools
+import os
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Generator, Iterable
 from typing import (
     Any,
-    List,
-    Optional,
-    Dict,
-    Tuple,
-    Union,
-    Iterable,
-    Callable,
-    Generator,
-    Set,
     NamedTuple,
-    Awaitable,
+    ParamSpec,
+    TypeVar,
 )
-from abc import ABC, abstractmethod
-from .Error import SourcePosition, SourceNode
-from . import Type, Expr, Env, Error, StdLib, Value, _parser, _util
+
+from . import Env, Error, Expr, StdLib, Type, Value, _parser, _util
 from ._util import WDLVersion, wdl_version_geq
+from .Error import SourceNode, SourcePosition
+
+P = ParamSpec("P")
+T = TypeVar("T")
 
 
 class StructTypeDef(SourceNode):
@@ -45,28 +42,28 @@ class StructTypeDef(SourceNode):
     Name of the struct type (in the current document)
     """
 
-    members: Dict[str, Type.Base]
+    members: dict[str, Type.Base]
     """
-    :type: Dict[str, WDL.Type.Base]
+    :type: dict[str, WDL.Type.Base]
 
     Member names and types
     """
 
-    imported: "Optional[Tuple[Document,StructTypeDef]]"
+    imported: "tuple[Document, StructTypeDef] | None"
     """
-    :type: Optional[Tuple[Document,StructTypeDef]]
+    :type: tuple[Document,StructTypeDef] | None
 
     If this struct is imported from another document, references that document and its definition
     there. The referenced definition might itself be imported from yet another document.
     """
 
-    parameter_meta: Dict[str, Any]
-    """:type: Dict[str,Any]
+    parameter_meta: dict[str, Any]
+    """:type: dict[str,Any]
 
     ``parameter_meta{}`` section as a JSON-like dict"""
 
-    meta: Dict[str, Any]
-    """:type: Dict[str,Any]
+    meta: dict[str, Any]
+    """:type: dict[str,Any]
 
     ``meta{}`` section as a JSON-like dict"""
 
@@ -74,10 +71,10 @@ class StructTypeDef(SourceNode):
         self,
         pos: SourcePosition,
         name: str,
-        members: Dict[str, Type.Base],
-        parameter_meta: Dict[str, Any],
-        meta: Dict[str, Any],
-        imported: "Optional[Tuple[Document,StructTypeDef]]" = None,
+        members: dict[str, Type.Base],
+        parameter_meta: dict[str, Any],
+        meta: dict[str, Any],
+        imported: "tuple[Document, StructTypeDef] | None" = None,
     ) -> None:
         super().__init__(pos)
         self.name = name
@@ -125,7 +122,7 @@ class WorkflowNode(SourceNode, ABC):
     conditional sections or vice versa, this counts the scatters only.
     """
 
-    _memo_workflow_node_dependencies: Optional[Set[str]] = None
+    _memo_workflow_node_dependencies: set[str] | None = None
 
     def __init__(self, workflow_node_id: str, pos: SourcePosition):
         super().__init__(pos)
@@ -133,9 +130,9 @@ class WorkflowNode(SourceNode, ABC):
         self.scatter_depth = 0
 
     @property
-    def workflow_node_dependencies(self) -> Set[str]:
+    def workflow_node_dependencies(self) -> set[str]:
         """
-        :type: Set[str]
+        :type: set[str]
 
         Set of workflow node IDs on which this node depends. Available once workflow has been
         typechecked.
@@ -153,7 +150,7 @@ class WorkflowNode(SourceNode, ABC):
 
     @abstractmethod
     def add_to_type_env(
-        self, struct_types: Env.Bindings[Dict[str, Type.Base]], type_env: Env.Bindings[Type.Base]
+        self, struct_types: Env.Bindings[dict[str, Type.Base]], type_env: Env.Bindings[Type.Base]
     ) -> Env.Bindings[Type.Base]:
         # typechecking helper -- add this node to the type environment; for sections, this includes
         # everything in the section body as visible outside of the section.
@@ -182,11 +179,11 @@ class Decl(WorkflowNode):
     """Declared value name
 
     :type: str"""
-    expr: Optional[Expr.Base]
-    """:type: Optional[WDL.Expr.Base]
+    expr: Expr.Base | None
+    """:type: WDL.Expr.Base | None
 
     Bound expression, if any"""
-    decor: Dict[str, Any]  # EXPERIMENTAL
+    decor: dict[str, Any]  # EXPERIMENTAL
     ""
 
     def __init__(
@@ -194,7 +191,7 @@ class Decl(WorkflowNode):
         pos: SourcePosition,
         type: Type.Base,
         name: str,
-        expr: Optional[Expr.Base] = None,
+        expr: Expr.Base | None = None,
         id_prefix="decl",
     ) -> None:
         super().__init__(id_prefix + "-" + name, pos)
@@ -205,8 +202,8 @@ class Decl(WorkflowNode):
 
     def __str__(self) -> str:
         if self.expr is None:
-            return "{} {}".format(str(self.type), self.name)
-        return "{} {} = {}".format(str(self.type), self.name, str(self.expr))
+            return f"{self.type!s} {self.name}"
+        return f"{self.type!s} {self.name} = {self.expr!s}"
 
     __repr__ = __str__
 
@@ -218,7 +215,7 @@ class Decl(WorkflowNode):
 
     def add_to_type_env(
         self,
-        struct_types: Env.Bindings[Dict[str, Type.Base]],
+        struct_types: Env.Bindings[dict[str, Type.Base]],
         type_env: Env.Bindings[Type.Base],
         collision_ok: bool = False,
     ) -> Env.Bindings[Type.Base]:
@@ -238,7 +235,7 @@ class Decl(WorkflowNode):
         self,
         type_env: Env.Bindings[Type.Base],
         stdlib: StdLib.Base,
-        struct_types: Env.Bindings[Dict[str, Type.Base]],
+        struct_types: Env.Bindings[dict[str, Type.Base]],
         check_quant: bool = True,
     ) -> None:
         # Infer the expression's type and ensure it checks against the declared
@@ -252,45 +249,141 @@ class Decl(WorkflowNode):
         yield from _expr_workflow_node_dependencies(self.expr)
 
 
+class HintsObject(SourceNode):
+    """
+    A ``hints { ... }`` object nested within a task ``hints{}`` section: either a
+    compute-environment block (e.g. ``aws: hints { ... }``) or the value of an entry
+    in an :class:`IOHints` block (e.g. ``person.cv: hints { ... }``).
+
+    Its ``values`` have the same shape as :attr:`Task.hints`.
+    """
+
+    values: dict[str, "HintValue"]
+    """:type: dict[str, WDL.Tree.HintValue]"""
+
+    def __init__(self, pos: SourcePosition, values: dict[str, "HintValue"]) -> None:
+        super().__init__(pos)
+        self.values = values
+
+    @property
+    def children(self) -> Iterable[SourceNode]:
+        """"""
+        yield from self.values.values()
+
+
+class IOHints(SourceNode):
+    """
+    An ``input { ... }`` or ``output { ... }`` block within a task ``hints{}`` section
+    (the values of the ``inputs``/``outputs`` hints), providing per-input or per-output
+    hints.
+
+    Keys are input/output names, or dotted paths into struct members (e.g.
+    ``person.cv``); values have the same shape as :attr:`Task.hints` (typically
+    :class:`HintsObject`).
+    """
+
+    kind: str
+    """:type: str
+
+    Either ``"input"`` or ``"output"``"""
+    values: dict[str, "HintValue"]
+    """:type: dict[str, WDL.Tree.HintValue]"""
+    key_pos: dict[str, SourcePosition]
+    """:type: dict[str, WDL.SourcePosition]
+
+    Source positions of the block's keys, for error reporting"""
+
+    def __init__(
+        self,
+        pos: SourcePosition,
+        kind: str,
+        values: dict[str, "HintValue"],
+        key_pos: dict[str, SourcePosition] | None = None,
+    ) -> None:
+        super().__init__(pos)
+        assert kind in ("input", "output")
+        self.kind = kind
+        self.values = values
+        self.key_pos = key_pos or {}
+
+    @property
+    def children(self) -> Iterable[SourceNode]:
+        """"""
+        yield from self.values.values()
+
+
+HintValue = Expr.Base | HintsObject | IOHints
+"""A value in a task ``hints{}`` section: a WDL expression, a nested
+:class:`HintsObject`, or an :class:`IOHints` block"""
+
+
+def _hint_exprs(
+    hints: dict[str, HintValue],
+) -> Generator[tuple[str, Expr.Base], None, None]:
+    # yield all expressions in a hints section with their key, recursing into
+    # nested HintsObject/IOHints values
+    for k, v in hints.items():
+        if isinstance(v, Expr.Base):
+            yield k, v
+        elif isinstance(v, (HintsObject, IOHints)):
+            yield from _hint_exprs(v.values)
+
+
 class Task(SourceNode):
     """
-    WDL Task
+    WDL task, with its input & output declarations, command, and requirements/runtime
     """
 
     name: str
     """:type: str"""
-    inputs: Optional[List[Decl]]
-    """:type: Optional[List[WDL.Tree.Decl]]
+    inputs: list[Decl] | None
+    """:type: list[WDL.Tree.Decl] | None
 
     Declarations in the ``input{}`` task section, if it's present"""
-    postinputs: List[Decl]
-    """:type: List[WDL.Tree.Decl]
+    postinputs: list[Decl]
+    """:type: list[WDL.Tree.Decl]
 
     Private declarations outside of the ``input{}`` task section"""
     command: Expr.String
     ":type: WDL.Expr.String"
-    outputs: List[Decl]
-    """:type: List[WDL.Tree.Decl]
+    outputs: list[Decl]
+    """:type: list[WDL.Tree.Decl]
 
     Output declarations"""
-    parameter_meta: Dict[str, Any]
-    """:type: Dict[str,Any]
+    parameter_meta: dict[str, Any]
+    """:type: dict[str,Any]
 
     ``parameter_meta{}`` section as a JSON-like dict"""
-    runtime: Dict[str, Expr.Base]
-    """:type: Dict[str,WDL.Expr.Base]
+    runtime: dict[str, Expr.Base]
+    """:type: dict[str,WDL.Expr.Base]
 
-    ``runtime{}`` section, with keys and corresponding expressions to be evaluated"""
-    # Original task section keyword, either "runtime" or "requirements"
-    runtime_section_name: Optional[str]
-    runtime_section_pos: Optional[SourcePosition]
-    # Source position of the runtime/requirements section, if present
-    requirements: Dict[str, Expr.Base]
-    """:type: Dict[str,WDL.Expr.Base]
+    ``requirements{}`` section (``runtime{}`` before WDL 1.2), with keys and corresponding
+    expressions to be evaluated"""
+    runtime_section_name: str | None
+    """:type: str | None
 
-    ``requirements{}`` section (for WDL 1.2+ tasks; refers to same dict as ``runtime``)"""
-    meta: Dict[str, Any]
-    """:type: Dict[str,Any]
+    Original keyword of the requirements/runtime section, either ``"requirements"`` or
+    ``"runtime"`` (None if absent)"""
+    runtime_section_pos: SourcePosition | None
+    """:type: WDL.SourcePosition | None
+
+    Source position of the requirements/runtime section, if present"""
+    requirements: dict[str, Expr.Base]
+    """:type: dict[str,WDL.Expr.Base]
+
+    Alias of ``runtime`` (refers to the same dict)"""
+    hints: dict[str, HintValue]
+    """:type: dict[str, WDL.Tree.HintValue]
+
+    ``hints{}`` section (for WDL 1.2+ tasks), with keys and corresponding expressions
+    (or nested hints/input/output objects) to be evaluated in the task input
+    environment"""
+    hints_section_pos: SourcePosition | None
+    """:type: WDL.SourcePosition | None
+
+    Source position of the hints section, if present"""
+    meta: dict[str, Any]
+    """:type: dict[str,Any]
 
     ``meta{}`` section as a JSON-like dict"""
 
@@ -304,15 +397,18 @@ class Task(SourceNode):
         self,
         pos: SourcePosition,
         name: str,
-        inputs: Optional[List[Decl]],
-        postinputs: List[Decl],
+        inputs: list[Decl] | None,
+        postinputs: list[Decl],
         command: Expr.String,
-        outputs: List[Decl],
-        parameter_meta: Dict[str, Any],
-        runtime: Dict[str, Expr.Base],
-        meta: Dict[str, Any],
-        runtime_section_name: Optional[str] = None,
-        runtime_section_pos: Optional[SourcePosition] = None,
+        outputs: list[Decl],
+        parameter_meta: dict[str, Any],
+        runtime: dict[str, Expr.Base],
+        meta: dict[str, Any],
+        runtime_section_name: str | None = None,
+        runtime_section_pos: SourcePosition | None = None,
+        *,
+        hints: dict[str, HintValue] | None = None,
+        hints_section_pos: SourcePosition | None = None,
     ) -> None:
         super().__init__(pos)
         self.name = name
@@ -325,6 +421,8 @@ class Task(SourceNode):
         self.runtime_section_name = runtime_section_name
         self.runtime_section_pos = runtime_section_pos
         self.requirements = self.runtime
+        self.hints = hints or {}
+        self.hints_section_pos = hints_section_pos
         self.meta = meta
         self.effective_wdl_version = "1.0"  # overridden by Document.__init__
         # TODO: enforce validity constraints on parameter_meta and runtime
@@ -336,7 +434,7 @@ class Task(SourceNode):
         Build the synthetic task runtime info struct type (WDL 1.2+).
         """
 
-        def meta_object_type(d: Dict[str, Any], name_prefix: str) -> Type.StructInstance:
+        def meta_object_type(d: dict[str, Any], name_prefix: str) -> Type.StructInstance:
             meta_json = Expr._meta_value_to_json(d)
             meta_value = Value._infer_from_json(
                 meta_json, struct_types=True, struct_prefix=f"__{name_prefix}"
@@ -384,6 +482,7 @@ class Task(SourceNode):
             ans = ans.bind("_runtime", Decl(self.pos, Type.Any(), "_runtime"))
             if wdl_version_geq(self.effective_wdl_version, WDLVersion.V1_2):
                 ans = ans.bind("_requirements", Decl(self.pos, Type.Any(), "_requirements"))
+                ans = ans.bind("_hints", Decl(self.pos, Type.Any(), "_hints"))
 
         for decl in reversed(self.inputs if self.inputs is not None else self.postinputs):
             ans = ans.bind(decl.name, decl)
@@ -429,12 +528,12 @@ class Task(SourceNode):
         yield self.command
         for d in self.outputs:
             yield d
-        for _, ex in self.runtime.items():
-            yield ex
+        yield from self.runtime.values()
+        yield from self.hints.values()
 
     def typecheck(
         self,
-        struct_types: Optional[Env.Bindings[Dict[str, Type.Base]]] = None,
+        struct_types: Env.Bindings[dict[str, Type.Base]] | None = None,
         check_quant: bool = True,
     ) -> None:
         struct_types = struct_types or Env.Bindings()
@@ -449,6 +548,16 @@ class Task(SourceNode):
                             str(decl.type), decl.name, "{}"
                         ),
                     )
+        # The runtime section is mutually exclusive with the requirements and
+        # hints sections (WDL 1.2 spec, Runtime section). A task can't declare
+        # both runtime and requirements sections (they share one section dict,
+        # and the parser rejects redundant sections), so runtime+hints is the
+        # combination to check here.
+        if self.runtime_section_name == "runtime" and self.hints_section_pos is not None:
+            raise Error.ValidationError(
+                self.hints_section_pos,
+                "task has both runtime and hints sections, which are mutually exclusive in WDL 1.2",
+            )
         # First collect a type environment for all the input & postinput
         # declarations, so that we're prepared for possible forward-references
         # in their right-hand side expressions.
@@ -462,23 +571,56 @@ class Task(SourceNode):
             # right-hand side expressions against the type environment.
             for decl in (self.inputs or []) + self.postinputs:
                 errors.try1(
-                    lambda: decl.typecheck(
-                        type_env, stdlib, check_quant=check_quant, struct_types=struct_types
-                    )
+                    decl.typecheck,
+                    type_env,
+                    stdlib,
+                    check_quant=check_quant,
+                    struct_types=struct_types,
                 )
             # Typecheck runtime expressions
-            for _, runtime_expr in self.runtime.items():
+            for runtime_expr in self.runtime.values():
                 errors.try1(
-                    (
-                        lambda runtime_expr: (
-                            lambda: runtime_expr.infer_type(
-                                type_env, stdlib, check_quant=check_quant, struct_types=struct_types
-                            )
-                        )
-                    )(runtime_expr)
+                    runtime_expr.infer_type,
+                    type_env,
+                    stdlib,
+                    check_quant=check_quant,
+                    struct_types=struct_types,
                 )  # .typecheck()
                 # (At this stage we don't care about the overall expression type, just that it
                 #  typechecks internally.)
+            # Typecheck hints expressions, in the same environment as runtime
+            # expressions (task inputs & postinputs, without task.*). Hint
+            # values cross the JSON boundary (overrides, backends), so their
+            # map keys are checked like input/output keys.
+            for hint_name, hint_expr in _hint_exprs(self.hints):
+                if (
+                    errors.try1(
+                        hint_expr.infer_type,
+                        type_env,
+                        stdlib,
+                        check_quant=check_quant,
+                        struct_types=struct_types,
+                    )
+                    is not None
+                ):
+                    errors.try1(
+                        _check_serializable_map_keys,
+                        hint_expr.type,
+                        f"task hint '{hint_name}'",
+                        hint_expr,
+                    )
+            if self.hints:
+                # Strict validation of the hints structure: reserved keys must
+                # have spec-accepted types, and input/output blocks may only
+                # name the task's actual inputs/outputs. Per the spec, the
+                # inputs block keys name parameters in the task's input{}
+                # section (private/postinput declarations don't qualify).
+                errors.try1(
+                    self._validate_hints,
+                    {decl.name: type_env[decl.name] for decl in self.inputs or []},
+                    {decl.name: decl.type for decl in self.outputs},
+                    struct_types,
+                )
             # Use separate environments for command/output typechecking, where WDL 1.2+ exposes
             # the task runtime info struct. Keep type_env unchanged so it documents that inputs,
             # postinputs, and runtime expressions can't depend on task.*.
@@ -502,12 +644,12 @@ class Task(SourceNode):
                 ).typecheck(Type.String())
             )
             for b in self.available_inputs:
-                errors.try1(lambda: _check_serializable_map_keys(b.value.type, b.name, b.value))
+                errors.try1(
+                    _check_serializable_map_keys, b.value.type, f"input/output {b.name}", b.value
+                )
             # Add output declarations to type environment
             for decl in self.outputs:
-                type_env2 = errors.try1(
-                    (lambda decl: lambda: decl.add_to_type_env(struct_types, output_env))(decl)
-                )
+                type_env2 = errors.try1(decl.add_to_type_env, struct_types, output_env)
                 if type_env2:
                     output_env = type_env2
             errors.maybe_raise()
@@ -515,11 +657,11 @@ class Task(SourceNode):
             stdlib = StdLib.TaskOutputs(self.effective_wdl_version)
             for decl in self.outputs:
                 errors.try1(
-                    lambda: decl.typecheck(
-                        output_env, stdlib, struct_types, check_quant=check_quant
-                    )
+                    decl.typecheck, output_env, stdlib, struct_types, check_quant=check_quant
                 )
-                errors.try1(lambda: _check_serializable_map_keys(decl.type, decl.name, decl))
+                errors.try1(
+                    _check_serializable_map_keys, decl.type, f"input/output {decl.name}", decl
+                )
 
         # check for cyclic dependencies among decls
         _detect_cycles(
@@ -564,48 +706,148 @@ class Task(SourceNode):
         source_lines += _source_excerpt(doc, self.pos, [self.command.pos])
         return "\n".join(source_lines).strip()
 
+    def _validate_hints(
+        self,
+        input_types: dict[str, Type.Base],
+        output_types: dict[str, Type.Base],
+        struct_types: Env.Bindings[dict[str, Type.Base]],
+    ) -> None:
+        # Strict validation of the hints structure: reserved keys must have
+        # spec-accepted types, "inputs"/"outputs" blocks must name actual
+        # task inputs/outputs (possibly dotted paths into struct members),
+        # and hints objects cannot be nested (WDL 1.2 spec, Hints section).
+        # The nested functions read the task-level values from this scope, so
+        # only the values under validation vary between recursive calls.
+
+        def validate_io(io: IOHints, decl_types: dict[str, Type.Base]) -> None:
+            # Each key must name one of the task's inputs/outputs (per the
+            # block kind), possibly a dotted path into struct members; each
+            # entry value is itself a hints object, validated recursively.
+            for key, value in io.values.items():
+                parts = key.split(".")
+                key_pos = io.key_pos.get(key, io.pos)
+                if parts[0] not in decl_types:
+                    raise Error.ValidationError(
+                        key_pos, f"task {self.name} has no {io.kind} named '{parts[0]}'"
+                    )
+                ty = decl_types[parts[0]]
+                for part in parts[1:]:
+                    # resolve struct types first: an output declaration's
+                    # struct types may not have been resolved yet here
+                    _resolve_struct_types(key_pos, ty, struct_types)
+                    members = (
+                        ty.members if isinstance(ty, (Type.StructInstance, Type.Object)) else None
+                    )
+                    if members is None or part not in members:
+                        raise Error.NoSuchMember(key_pos, part)
+                    ty = members[part]
+                if isinstance(value, HintsObject):
+                    # the entry value is itself a hints object, so its members
+                    # are validated as members of a hints object (no further
+                    # nesting)
+                    validate(value.values, inside_hints_object=True)
+                elif isinstance(value, IOHints):
+                    raise Error.ValidationError(
+                        value,
+                        "input/output hints blocks may only appear as the 'inputs'/'outputs'"
+                        " task hints, not nested within another input/output hints block",
+                    )
+                elif isinstance(value, Expr.Base):
+                    raise Error.ValidationError(
+                        value,
+                        f"task {io.kind} hint '{key}' must be a hints {{ ... }} block",
+                    )
+
+        def validate(values: dict[str, HintValue], inside_hints_object: bool = False) -> None:
+            # Validate one level of the hints structure (the top-level
+            # section, or recursively the members of a nested hints object,
+            # which follow the same rules).
+            for alias, name in _TASK_HINT_ALIASES.items():
+                if alias in values and name in values:
+                    raise Error.ValidationError(
+                        values[alias],
+                        f"task hint '{alias}' is an alias of '{name}', which is also given",
+                    )
+            for key, value in values.items():
+                if key in ("inputs", "outputs"):
+                    kind = "input" if key == "inputs" else "output"
+                    if not (isinstance(value, IOHints) and value.kind == kind):
+                        raise Error.ValidationError(
+                            value, f"task hint '{key}' must be an {kind} {{ ... }} block"
+                        )
+                    validate_io(value, input_types if kind == "input" else output_types)
+                elif isinstance(value, Expr.Base):
+                    _check_reserved_hint_type(key, value)
+                elif isinstance(value, HintsObject):
+                    if key in _TASK_HINT_TYPES:
+                        raise Error.ValidationError(
+                            value,
+                            "task hint '{}' accepts {}, not a hints {{}} block".format(
+                                key,
+                                " or ".join(ty.__name__ for ty in _TASK_HINT_TYPES[key]),
+                            ),
+                        )
+                    if inside_hints_object:
+                        raise Error.ValidationError(
+                            value,
+                            "hints objects cannot be nested: a member of a hints object"
+                            " may not itself have a hints value",
+                        )
+                    validate(value.values, inside_hints_object=True)
+                elif isinstance(value, IOHints):
+                    # the block kind follows from the key: input/output blocks
+                    # are only accepted under the "inputs"/"outputs" keys
+                    # (handled above)
+                    raise Error.ValidationError(
+                        value,
+                        f"task hint '{key}' must not be an input/output block; input/output"
+                        " blocks are only allowed under the 'inputs' and 'outputs' hint keys",
+                    )
+
+        validate(self.hints)
+
 
 class Call(WorkflowNode):
     """A call (within a workflow) to a task or sub-workflow"""
 
-    callee_id: List[str]
+    callee_id: list[str]
     """
-    :type: List[str]
+    :type: list[str]
 
-    The called task; either one string naming a task in the current document, or an import
-    namespace and task name.
+    The called task/workflow; either one string naming a task in the current document, or an
+    import namespace and task/workflow name.
     """
     name: str
-    """:type: string
+    """:type: str
 
     Call name, defaults to task/workflow name"""
-    after: List[str]
-    """:type: string
+    after: list[str]
+    """:type: list[str]
 
     Call names on which this call depends (even if none of their outputs are used in this call's
     inputs)
     """
-    _after_node_ids: Set[str]
+    _after_node_ids: set[str]
 
-    inputs: Dict[str, Expr.Base]
+    inputs: dict[str, Expr.Base]
     """
-    :type: Dict[str,WDL.Expr.Base]
+    :type: dict[str,WDL.Expr.Base]
 
     Call inputs provided"""
 
-    callee: Optional[Union[Task, "Workflow"]]
+    callee: "Task | Workflow | None"
     """
-    :type: Union[WDL.Tree.Task, WDL.Tree.Workflow]
+    :type: WDL.Tree.Task | WDL.Tree.Workflow
 
     Refers to the ``Task`` or imported ``Workflow`` object to be called (after AST typechecking)"""
 
     def __init__(
         self,
         pos: SourcePosition,
-        callee_id: List[str],
-        alias: Optional[str],
-        inputs: Dict[str, Expr.Base],
-        after: Optional[List[str]] = None,
+        callee_id: list[str],
+        alias: str | None,
+        inputs: dict[str, Expr.Base],
+        after: list[str] | None = None,
     ) -> None:
         assert callee_id
         self.callee_id = callee_id
@@ -613,14 +855,13 @@ class Call(WorkflowNode):
         super().__init__("call-" + self.name, pos)
         self.inputs = inputs
         self.callee = None
-        self.after = after if after is not None else list()
+        self.after = after if after is not None else []
         self._after_node_ids = set()
 
     @property
     def children(self) -> Iterable[SourceNode]:
         """"""
-        for _, ex in self.inputs.items():
-            yield ex
+        yield from self.inputs.values()
 
     def resolve(self, doc: "Document") -> None:
         # Set self.callee to the Task/Workflow being called. Use exactly once
@@ -641,7 +882,9 @@ class Call(WorkflowNode):
                 if callee_doc is doc:
                     raise Error.CircularDependencies(self)
                 if not wf.complete_calls or (wf.outputs is None and wf.effective_outputs):
-                    raise Error.UncallableWorkflow(self, ".".join(self.callee_id))
+                    raise Error.UncallableWorkflow(
+                        self, ".".join(self.callee_id), _uncallable_reasons(wf)
+                    )
                 self.callee = wf
             else:
                 for task in callee_doc.tasks:
@@ -657,7 +900,7 @@ class Call(WorkflowNode):
         assert isinstance(self.callee, (Task, Workflow))
 
     def add_to_type_env(
-        self, struct_types: Env.Bindings[Dict[str, Type.Base]], type_env: Env.Bindings[Type.Base]
+        self, struct_types: Env.Bindings[dict[str, Type.Base]], type_env: Env.Bindings[Type.Base]
     ) -> Env.Bindings[Type.Base]:
         # Add the call's outputs to the type environment under the appropriate
         # namespace, after checking for namespace collisions.
@@ -667,9 +910,7 @@ class Call(WorkflowNode):
         if type_env.has_namespace(self.name):
             raise Error.MultipleDefinitions(
                 self,
-                "Workflow has multiple calls named {}; give calls distinct names using `call {} as NAME ...`".format(
-                    self.name, self.callee.name
-                ),
+                f"Workflow has multiple calls named {self.name}; give calls distinct names using `call {self.callee.name} as NAME ...`",
             )
         # add a dummy _present binding to ensure the namespace exists even if callee has no outputs
         return Env.merge(
@@ -678,7 +919,7 @@ class Call(WorkflowNode):
 
     def typecheck_input(
         self,
-        struct_types: Env.Bindings[Dict[str, Type.Base]],
+        struct_types: Env.Bindings[dict[str, Type.Base]],
         type_env: Env.Bindings[Type.Base],
         stdlib: StdLib.Base,
         check_quant: bool,
@@ -697,7 +938,7 @@ class Call(WorkflowNode):
                 raise Error.NoSuchCall(self, call_after)
 
         # Make a set of the input names which are required for this call
-        required_inputs = set(decl.name for decl in self.callee.required_inputs)
+        required_inputs = {decl.name for decl in self.callee.required_inputs}
 
         # typecheck call inputs against task/workflow input declarations
         with Error.multi_context() as errors:
@@ -706,22 +947,19 @@ class Call(WorkflowNode):
                     decl = self.callee.available_inputs[name]
                     # treat input with default as optional, with or without the ? type quantifier
                     decltype = decl.type.copy(optional=True) if decl.expr else decl.type
-                    errors.try1(
-                        (
-                            lambda expr, decltype: (
-                                lambda: expr.infer_type(
-                                    type_env,
-                                    stdlib,
-                                    check_quant=check_quant,
-                                    struct_types=struct_types,
-                                ).typecheck(decltype)
-                            )
-                        )(expr, decltype)
-                    )
+
+                    def check_input_expr(expr=expr, decltype=decltype) -> Expr.Base:
+                        return expr.infer_type(
+                            type_env,
+                            stdlib,
+                            check_quant=check_quant,
+                            struct_types=struct_types,
+                        ).typecheck(decltype)
+
+                    errors.try1(check_input_expr)
                 except KeyError:
                     errors.append(Error.NoSuchInput(expr, name))
-                if name in required_inputs:
-                    required_inputs.remove(name)
+                required_inputs.discard(name)
         assert (not required_inputs) == (not list(self.required_inputs))
         return not required_inputs
 
@@ -757,7 +995,7 @@ class Call(WorkflowNode):
 
     @property
     def effective_outputs(self) -> Env.Bindings[Type.Base]:
-        """:type: WDL.Env.Bindings[WDL.Tree.Decl]
+        """:type: WDL.Env.Bindings[WDL.Type.Base]
 
         Yields the effective outputs of the callee Task or Workflow, in a
         namespace according to the call name.
@@ -773,6 +1011,23 @@ class Call(WorkflowNode):
         yield from self._after_node_ids
         for expr in self.inputs.values():
             yield from _expr_workflow_node_dependencies(expr)
+
+
+class CallTry(Call):
+    """A call whose tolerated runtime failures produce null optional outputs"""
+
+    @property
+    def effective_outputs(self) -> Env.Bindings[Type.Base]:
+        """:type: WDL.Env.Bindings[WDL.Type.Base]
+
+        Yields the effective outputs of the callee Task or Workflow, optionalized in a namespace
+        according to the call name.
+        """
+        ans: Env.Bindings[Type.Base] = Env.Bindings()
+        assert self.callee
+        for outp in reversed(list(self.callee.effective_outputs)):
+            ans = ans.bind(self.name + "." + outp.name, outp.value.copy(optional=True), self)
+        return ans
 
 
 class Gather(WorkflowNode):
@@ -796,20 +1051,20 @@ class Gather(WorkflowNode):
     The ``Scatter``/``Conditional`` section implying this Gather operation
     """
 
-    referee: "Union[Decl, Call, Gather]"
+    referee: "Decl | Call | Gather"
     """
-    :type: Union[Decl, Call, Gather]
+    :type: Decl | Call | Gather
 
     The ``Decl``, ``Call``, or sub-``Gather`` node from which this operation "gathers"
     """
 
-    def __init__(self, section: "WorkflowSection", referee: "Union[Decl, Call, Gather]") -> None:
+    def __init__(self, section: "WorkflowSection", referee: "Decl | Call | Gather") -> None:
         super().__init__("gather-" + referee.workflow_node_id, referee.pos)
         self.section = section
         self.referee = referee
 
     def add_to_type_env(
-        self, struct_types: Env.Bindings[Dict[str, Type.Base]], type_env: Env.Bindings[Type.Base]
+        self, struct_types: Env.Bindings[dict[str, Type.Base]], type_env: Env.Bindings[Type.Base]
     ) -> Env.Bindings[Type.Base]:
         raise NotImplementedError()
 
@@ -823,7 +1078,7 @@ class Gather(WorkflowNode):
         return []
 
     @property
-    def final_referee(self) -> Union[Decl, Call]:
+    def final_referee(self) -> Decl | Call:
         """
         The ``Decl`` or ``Call`` node found at the end of the referee chain through any nested
         ``Gather`` nodes
@@ -840,15 +1095,15 @@ class WorkflowSection(WorkflowNode):
     Base class for workflow nodes representing scatter and conditional sections
     """
 
-    body: List[WorkflowNode]
+    body: list[WorkflowNode]
     """
-    :type: List[WorkflowNode]
+    :type: list[WorkflowNode]
 
     Section body, potentially including nested sections.
     """
-    gathers: Dict[str, Gather]
+    gathers: dict[str, Gather]
     """
-    :type: Dict[str, Gather]
+    :type: dict[str, Gather]
 
     ``Gather`` nodes exposing the section body's products to the rest of the workflow. The dict is
     keyed by ``workflow_node_id`` of the interior node, to expedite looking up the corresponding
@@ -859,21 +1114,22 @@ class WorkflowSection(WorkflowNode):
     upon visiting the section node at runtime.
     """
 
-    _type_env: Optional[Env.Bindings[Type.Base]] = None
+    _type_env: Env.Bindings[Type.Base] | None = None
     """
     After typechecking: the type environment, INSIDE the section, consisting of
+
     - everything available outside of the section
     - declarations and call outputs in the scatter (singletons)
     - declarations & outputs gathered from sub-sections (arrays/optionals)
     - the scatter variable, if applicable
     """
 
-    def __init__(self, body: List[WorkflowNode], *args, **kwargs):
+    def __init__(self, body: list[WorkflowNode], *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.body = body
         # TODO: add dependency on self to each body node?
         # populate gathers
-        self.gathers = dict()
+        self.gathers = {}
         for elt in self.body:
             if isinstance(elt, (Decl, Call)):
                 # assert elt.workflow_node_id not in self.gathers
@@ -906,7 +1162,7 @@ class Scatter(WorkflowSection):
 
     variable: str
     """
-    :type: string
+    :type: str
 
     Scatter variable name"""
     expr: Expr.Base
@@ -916,9 +1172,9 @@ class Scatter(WorkflowSection):
     Expression for the array over which to scatter"""
 
     def __init__(
-        self, pos: SourcePosition, variable: str, expr: Expr.Base, body: List[WorkflowNode]
+        self, pos: SourcePosition, variable: str, expr: Expr.Base, body: list[WorkflowNode]
     ) -> None:
-        super().__init__(body, "scatter-L{}C{}-{}".format(pos.line, pos.column, variable), pos)
+        super().__init__(body, f"scatter-L{pos.line}C{pos.column}-{variable}", pos)
         self.variable = variable
         self.expr = expr
 
@@ -933,7 +1189,7 @@ class Scatter(WorkflowSection):
         yield from super().children
 
     def add_to_type_env(
-        self, struct_types: Env.Bindings[Dict[str, Type.Base]], type_env: Env.Bindings[Type.Base]
+        self, struct_types: Env.Bindings[dict[str, Type.Base]], type_env: Env.Bindings[Type.Base]
     ) -> Env.Bindings[Type.Base]:
         # Add declarations and call outputs in this section as they'll be
         # available outside of the section (i.e. a declaration of type T is
@@ -986,12 +1242,12 @@ class Conditional(WorkflowSection):
 
     expr: Expr.Base
     """
-    :tree: WDL.Expr.Base
+    :type: WDL.Expr.Base
 
     Boolean expression"""
 
-    def __init__(self, pos: SourcePosition, expr: Expr.Base, body: List[WorkflowNode]) -> None:
-        super().__init__(body, "if-L{}C{}".format(pos.line, pos.column), pos)
+    def __init__(self, pos: SourcePosition, expr: Expr.Base, body: list[WorkflowNode]) -> None:
+        super().__init__(body, f"if-L{pos.line}C{pos.column}", pos)
         # TODO: add to id the name of 'shallowest' (closest to root) ident in expr
         self.expr = expr
 
@@ -1002,7 +1258,7 @@ class Conditional(WorkflowSection):
         yield from super().children
 
     def add_to_type_env(
-        self, struct_types: Env.Bindings[Dict[str, Type.Base]], type_env: Env.Bindings[Type.Base]
+        self, struct_types: Env.Bindings[dict[str, Type.Base]], type_env: Env.Bindings[Type.Base]
     ) -> Env.Bindings[Type.Base]:
         # Add declarations and call outputs in this section as they'll be
         # available outside of the section (i.e. a declaration of type T is
@@ -1046,42 +1302,59 @@ class Conditional(WorkflowSection):
 
 
 class Workflow(SourceNode):
+    """
+    WDL workflow, with its input & output declarations and body of calls, declarations, and
+    ``scatter``/``if`` sections
+    """
+
     name: str
     ":type: str"
-    inputs: Optional[List[Decl]]
-    """:type: List[WDL.Tree.Decl]
+    inputs: list[Decl] | None
+    """:type: list[WDL.Tree.Decl]
 
     Declarations in the ``input{}`` workflow section, if it's present"""
-    body: List[WorkflowNode]
-    """:type: List[Union[WDL.Tree.Decl,WDL.Tree.Call,WDL.Tree.Scatter,WDL.Tree.Conditional]]
+    body: list[WorkflowNode]
+    """:type: list[WDL.Tree.Decl | WDL.Tree.Call | WDL.Tree.Scatter | WDL.Tree.Conditional]
 
     Workflow body in between ``input{}`` and ``output{}`` sections, if any
     """
-    outputs: Optional[List[Decl]]
-    """:type: Optional[List[WDL.Tree.Decl]]
+    outputs: list[Decl] | None
+    """:type: list[WDL.Tree.Decl] | None
 
     Workflow output declarations, if the ``output{}`` section is present"""
     # following two fields temporarily hold old-style (pre 1.0) outputs with
     # bare identifiers or namespace wildcards. We postprocess them into
     # full declarations as expected in WDL 1.0+.
-    _output_idents: List[List[str]]
-    _output_idents_pos: Optional[Error.SourcePosition]
-    parameter_meta: Dict[str, Any]
+    _output_idents: list[list[str]]
+    _output_idents_pos: Error.SourcePosition | None
+    parameter_meta: dict[str, Any]
     """
-    :type: Dict[str,Any]
+    :type: dict[str,Any]
 
     ``parameter_meta{}`` section as a JSON-like dict"""
-    meta: Dict[str, Any]
+    meta: dict[str, Any]
     """
-    :type: Dict[str,Any]
+    :type: dict[str,Any]
 
     ``meta{}`` section as a JSON-like dict"""
+    hints: dict[str, HintValue]
+    """
+    :type: dict[str, WDL.Tree.HintValue]
 
-    _type_env: Optional[Env.Bindings[Type.Base]] = None
+    ``hints{}`` section (for WDL 1.2+ workflows), in the same representation
+    as :attr:`Task.hints`; unlike task hints, the spec requires workflow hint
+    values to be literals, as enforced by ``Workflow.typecheck``"""
+    hints_section_pos: SourcePosition | None
+    """:type: WDL.SourcePosition | None
+
+    Source position of the hints section, if present"""
+
+    _type_env: Env.Bindings[Type.Base] | None = None
     """
     After typechecking: the type environment in the main workflow body,
+
     - declarations at the top level of the workflow body
-    - outputs of calls at the top level the workflow body
+    - outputs of calls at the top level of the workflow body
     - declarations & outputs inside scatter sections (as arrays)
     - declarations & outputs inside conditional sections (as optionals)
     """
@@ -1092,7 +1365,7 @@ class Workflow(SourceNode):
     all required inputs (and thus cannot be called from another workflow).
     """
 
-    _nodes_by_id: Dict[str, WorkflowNode]  # memoizer
+    _nodes_by_id: dict[str, WorkflowNode]  # memoizer
 
     effective_wdl_version: str
     """:type: str
@@ -1104,13 +1377,16 @@ class Workflow(SourceNode):
         self,
         pos: SourcePosition,
         name: str,
-        inputs: Optional[List[Decl]],
-        body: List[WorkflowNode],
-        outputs: Optional[List[Decl]],
-        parameter_meta: Dict[str, Any],
-        meta: Dict[str, Any],
-        output_idents: Optional[List[List[str]]] = None,
-        output_idents_pos: Optional[SourcePosition] = None,
+        inputs: list[Decl] | None,
+        body: list[WorkflowNode],
+        outputs: list[Decl] | None,
+        parameter_meta: dict[str, Any],
+        meta: dict[str, Any],
+        output_idents: list[list[str]] | None = None,
+        output_idents_pos: SourcePosition | None = None,
+        *,
+        hints: dict[str, HintValue] | None = None,
+        hints_section_pos: SourcePosition | None = None,
     ) -> None:
         super().__init__(pos)
         self.name = name
@@ -1121,6 +1397,8 @@ class Workflow(SourceNode):
         self._output_idents_pos = output_idents_pos
         self.parameter_meta = parameter_meta
         self.meta = meta
+        self.hints = hints or {}
+        self.hints_section_pos = hints_section_pos
         self.complete_calls = True
         self._nodes_by_id = {}
         self.effective_wdl_version = ""  # overridden by Document.__init__
@@ -1180,8 +1458,21 @@ class Workflow(SourceNode):
         return ans
 
     @property
+    def incomplete_calls(self) -> Iterable["Call"]:
+        """:type: Iterable[WDL.Tree.Call]
+
+        Yields the calls in the workflow, including those nested within scatter and conditional
+        sections, which don't supply all of the callee's required inputs. Such inputs must instead
+        be supplied at workflow launch, which means the workflow can't be used as a subworkflow
+        (:attr:`complete_calls` is False).
+        """
+        for c in _calls(self):
+            if c.callee and next(iter(c.required_inputs), None) is not None:
+                yield c
+
+    @property
     def effective_outputs(self) -> Env.Bindings[Type.Base]:
-        """:type: WDL.Env.Bindings[Decl]
+        """:type: WDL.Env.Bindings[WDL.Type.Base]
 
         If the ``output{}`` workflow section is present, yields the names and
         types therein, at the top level of the Env. Otherwise, yield all the
@@ -1204,10 +1495,10 @@ class Workflow(SourceNode):
         """"""
         for d in self.inputs or []:
             yield d
-        for elt in self.body:
-            yield elt
+        yield from self.body
         for d in self.outputs or []:
             yield d
+        yield from self.hints.values()
 
     def typecheck(self, doc: "Document", check_quant: bool) -> None:
         assert doc.workflow is self
@@ -1225,27 +1516,46 @@ class Workflow(SourceNode):
             #    sections)
             for decl in self.inputs or []:
                 errors.try1(
-                    (
-                        lambda decl, type_env: (
-                            lambda: decl.typecheck(
-                                type_env,
-                                stdlib,
-                                check_quant=check_quant,
-                                struct_types=doc._struct_types,
-                            )
-                        )
-                    )(decl, self._type_env)
+                    decl.typecheck,
+                    self._type_env,
+                    stdlib,
+                    check_quant=check_quant,
+                    struct_types=doc._struct_types,
                 )
-            if errors.try1(lambda: _typecheck_workflow_body(doc, stdlib, check_quant)) is False:
+            if errors.try1(_typecheck_workflow_body, doc, stdlib, check_quant) is False:
                 self.complete_calls = False
             for b in self.available_inputs:
-                errors.try1(lambda: _check_serializable_map_keys(b.value.type, b.name, b.value))
-            # 4. convert deprecated output_idents, if any, to output declarations
+                errors.try1(
+                    _check_serializable_map_keys, b.value.type, f"input/output {b.name}", b.value
+                )
+            # 4. infer types of the workflow hints expressions, using an
+            #    empty type environment (workflow hint values are literals);
+            #    then check each one is a literal, which relies on the
+            #    inferred types (Expr.Base.literal)
+            for hint_name, hint_expr in _hint_exprs(self.hints):
+                if (
+                    errors.try1(
+                        hint_expr.infer_type,
+                        Env.Bindings(),
+                        stdlib,
+                        check_quant=check_quant,
+                        struct_types=doc._struct_types,
+                    )
+                    is not None
+                ):
+                    errors.try1(_check_workflow_hint_literal, hint_expr)
+                    errors.try1(
+                        _check_serializable_map_keys,
+                        hint_expr.type,
+                        f"workflow hint '{hint_name}'",
+                        hint_expr,
+                    )
+            # 5. convert deprecated output_idents, if any, to output declarations
             if self._output_idents:
                 self._rewrite_output_idents()
-            # 5. typecheck the output expressions
+            # 6. typecheck the output expressions
             if self.outputs:
-                output_names: Set[str] = set()
+                output_names: set[str] = set()
                 output_type_env = self._type_env
                 assert output_type_env is not None
                 for output in self.outputs:
@@ -1271,18 +1581,20 @@ class Workflow(SourceNode):
                         collision_ok=getattr(output, "_rewritten_ident", False),
                     )
                     errors.try1(
-                        lambda output=output: output.typecheck(
-                            output_type_env,
-                            stdlib,
-                            check_quant=check_quant,
-                            struct_types=doc._struct_types,
-                        )
+                        output.typecheck,
+                        output_type_env,
+                        stdlib,
+                        check_quant=check_quant,
+                        struct_types=doc._struct_types,
                     )
                     output_type_env = output_type_env2
                     errors.try1(
-                        lambda: _check_serializable_map_keys(output.type, output.name, output)
+                        _check_serializable_map_keys,
+                        output.type,
+                        f"input/output {output.name}",
+                        output,
                     )
-        # 6. check for cyclic dependencies
+        # 7. check for cyclic dependencies
         _detect_cycles(_workflow_dependency_matrix(self))
 
     def _rewrite_output_idents(self) -> None:
@@ -1396,26 +1708,27 @@ class Workflow(SourceNode):
         return "\n".join(source_lines).strip()
 
 
-SourceComment = NamedTuple("SourceComment", [("pos", Error.SourcePosition), ("text", str)])
-"""
-Position and text of a comment. The text includes the ``#`` and any preceding or trailing
-spaces/tabs.
-"""
+class SourceComment(NamedTuple):
+    """
+    Position and text of a comment. The text includes the ``#`` and any preceding or trailing
+    spaces/tabs.
+    """
 
-DocImport = NamedTuple(
-    "DocImport",
-    [
-        ("pos", Error.SourcePosition),
-        ("uri", str),
-        ("namespace", str),
-        ("aliases", List[Tuple[str, str]]),
-        ("doc", "Optional[Document]"),
-    ],
-)
-"""
-Represents one imported document, with position of the import statement, import URI, namespace,
-struct type aliases, and (after typechecking) the ``Document`` object.
-"""
+    pos: Error.SourcePosition
+    text: str
+
+
+class DocImport(NamedTuple):
+    """
+    Represents one imported document, with position of the import statement, import URI, namespace,
+    struct type aliases, and (after typechecking) the ``Document`` object.
+    """
+
+    pos: Error.SourcePosition
+    uri: str
+    namespace: str
+    aliases: list[tuple[str, str]]
+    doc: "Document | None"
 
 
 class Document(SourceNode):
@@ -1431,63 +1744,63 @@ class Document(SourceNode):
     Original WDL source code text
     """
 
-    source_lines: List[str]
+    source_lines: list[str]
     """
-    :type: List[str]
+    :type: list[str]
 
     Original WDL source code text split by newlines. ``SourcePosition`` line numbers are
     one-based, so line number ``L`` corresponds to ``source_lines[L-1]``.
     """
 
-    source_comments: List[Optional[SourceComment]]
+    source_comments: list[SourceComment | None]
     """
-    :type: List[Optional[SourceComment]]
+    :type: list[SourceComment | None]
 
     Lookup table for source code comments. ``source_comments`` has the same length as
     ``source_lines``, and each entry is the :class:`WDL.Tree.SourceComment` found on the
     corresponding source line, or ``None`` if the line has no comment.
     """
 
-    wdl_version: Optional[str]
+    wdl_version: str | None
     """
-    :type: Optional[str]
+    :type: str | None
 
     Declared WDL language version, if any
     """
 
     effective_wdl_version: str
     """
-    :type"
+    :type: str
 
     ``wdl_version if wdl_version is not None else "draft-2"``
     """
 
-    imports: List[DocImport]
+    imports: list[DocImport]
     """
-    :type: List[DocImport]
+    :type: list[DocImport]
 
     Imported documents"""
     struct_typedefs: Env.Bindings[StructTypeDef]
     """:type: Env.Bindings[WDL.Tree.StructTypeDef]"""
 
-    _struct_types: Env.Bindings[Dict[str, Type.Base]]
+    _struct_types: Env.Bindings[dict[str, Type.Base]]
     # simpler mapping of struct names to their members, used for typechecking ops
 
-    tasks: List[Task]
-    """:type: List[WDL.Tree.Task]"""
-    workflow: Optional[Workflow]
-    """:type: Optional[WDL.Tree.Workflow]"""
+    tasks: list[Task]
+    """:type: list[WDL.Tree.Task]"""
+    workflow: Workflow | None
+    """:type: WDL.Tree.Workflow | None"""
 
     def __init__(
         self,
         source_text: str,
         pos: SourcePosition,
-        imports: List[DocImport],
-        struct_typedefs: Dict[str, StructTypeDef],
-        tasks: List[Task],
-        workflow: Optional[Workflow],
-        comments: List[SourceComment],
-        wdl_version: Optional[str],
+        imports: list[DocImport],
+        struct_typedefs: dict[str, StructTypeDef],
+        tasks: list[Task],
+        workflow: Workflow | None,
+        comments: list[SourceComment],
+        wdl_version: str | None,
     ) -> None:
         super().__init__(pos)
         self.imports = imports
@@ -1520,8 +1833,7 @@ class Document(SourceNode):
         for stb in self.struct_typedefs:
             assert isinstance(stb, Env.Binding) and isinstance(stb.value, StructTypeDef)
             yield stb.value
-        for task in self.tasks:
-            yield task
+        yield from self.tasks
         if self.workflow:
             yield self.workflow
 
@@ -1551,13 +1863,7 @@ class Document(SourceNode):
                         Error.MultipleDefinitions(task, "Multiple tasks named " + task.name)
                     )
                 names.add(task.name)
-                errors.try1(
-                    (
-                        lambda task: (
-                            lambda: task.typecheck(self._struct_types, check_quant=check_quant)
-                        )
-                    )(task)
-                )
+                errors.try1(task.typecheck, self._struct_types, check_quant=check_quant)
         # typecheck the workflow
         if self.workflow:
             if self.workflow.name in names:
@@ -1568,15 +1874,15 @@ class Document(SourceNode):
             self.workflow.typecheck(self, check_quant=check_quant)
 
 
-async def resolve_file_import(uri: str, path: List[str], importer: Optional[Document]) -> str:
-    if uri.startswith("http://") or uri.startswith("https://"):
+async def resolve_file_import(uri: str, path: list[str], importer: Document | None) -> str:
+    if uri.startswith(("http://", "https://")):
         # for now we do nothing with web URIs
         return uri
     if uri.startswith("file:///"):
         uri = uri[7:]
     if os.path.isabs(uri):
         # given an already-absolute filename, just normalize it
-        ans: Optional[str] = os.path.abspath(uri)
+        ans: str | None = os.path.abspath(uri)
     else:
         # resolving a relative import: before searching the user-provided path directories, try the
         # directory of the importing document (if any), or the current working directory
@@ -1595,27 +1901,33 @@ async def resolve_file_import(uri: str, path: List[str], importer: Optional[Docu
     raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), uri)
 
 
-ReadSourceResult = NamedTuple("ReadSourceResult", [("source_text", str), ("abspath", str)])
+class ReadSourceResult(NamedTuple):
+    """
+    Result of a ``read_source`` routine (see :func:`WDL.read_source_default`): the WDL source text,
+    and the absolute filename/URI from which it was read.
+    """
+
+    source_text: str
+    abspath: str
 
 
 async def read_source_default(
-    uri: str, path: List[str], importer: Optional[Document]
+    uri: str, path: list[str], importer: Document | None
 ) -> ReadSourceResult:
     abspath = await resolve_file_import(uri, path, importer)
     # TODO: actual async read
-    with open(abspath, "r") as infile:
+    with open(abspath, "r") as infile:  # noqa: ASYNC230
         return ReadSourceResult(source_text=infile.read(), abspath=abspath)
 
 
 async def _load_async(
     uri: str,
-    path: Optional[List[str]] = None,
+    path: list[str] | None = None,
     check_quant: bool = True,
-    read_source: Optional[
-        Callable[[str, List[str], Optional[Document]], Awaitable[ReadSourceResult]]
-    ] = None,
+    read_source: Callable[[str, list[str], Document | None], Awaitable[ReadSourceResult]]
+    | None = None,
     import_max_depth: int = 10,
-    importer: Optional[Document] = None,
+    importer: Document | None = None,
 ) -> Document:
     path = list(path) if path is not None else []
     read_source = read_source or read_source_default
@@ -1666,19 +1978,18 @@ async def _load_async(
                 exn1.declared_wdl_version = doc.wdl_version
         multi.source_text = read_rslt.source_text
         multi.declared_wdl_version = doc.wdl_version
-        raise multi
+        raise
     return doc
 
 
 def _load(
     uri: str,
-    path: Optional[List[str]] = None,
+    path: list[str] | None = None,
     check_quant: bool = True,
-    read_source: Optional[
-        Callable[[str, List[str], Optional[Document]], Awaitable[ReadSourceResult]]
-    ] = None,
+    read_source: Callable[[str, list[str], Document | None], Awaitable[ReadSourceResult]]
+    | None = None,
     import_max_depth: int = 10,
-    importer: Optional[Document] = None,
+    importer: Document | None = None,
 ) -> Document:
     return asyncio.run(
         _load_async(
@@ -1692,12 +2003,66 @@ def _load(
     )
 
 
+def _check_workflow_hint_literal(expr: Expr.Base) -> None:
+    # workflow hint values must be literals (WDL 1.2 spec)
+    if expr.literal is None:
+        raise Error.ValidationError(expr, "workflow hint values must be literals")
+
+
+# The spec's camelCase aliases for reserved task hints, and the names they're
+# normalized to when hints are evaluated
+_TASK_HINT_ALIASES: dict[str, str] = {
+    "maxCpu": "max_cpu",
+    "maxMemory": "max_memory",
+    "localizationOptional": "localization_optional",
+}
+
+
+# Accepted types for the reserved task hint keys (WDL 1.2 spec, "Reserved Task
+# Hints"), including the spec's camelCase aliases. Hint keys not listed here
+# (nor "inputs"/"outputs") are deliberately unconstrained.
+_TASK_HINT_TYPES: dict[str, tuple[type[Type.Base], ...]] = {
+    "max_cpu": (Type.Int, Type.Float),
+    "maxCpu": (Type.Int, Type.Float),
+    "max_memory": (Type.Int, Type.String),
+    "maxMemory": (Type.Int, Type.String),
+    "disks": (Type.String, Type.Map),
+    "gpu": (Type.Int, Type.String),
+    "fpga": (Type.Int, Type.String),
+    "short_task": (Type.Boolean,),
+    "localization_optional": (Type.Boolean,),
+    "localizationOptional": (Type.Boolean,),
+}
+
+
+def _check_reserved_hint_type(key: str, expr: Expr.Base) -> None:
+    # If key is a reserved task hint, the (already type-inferred) expression's
+    # type must be one of the spec-accepted types. This is a stricter test
+    # than WDL type coercion: a String expression coerces to Int/Float in WDL,
+    # but must not satisfy a reserved hint accepting only Int|Float (e.g.
+    # max_cpu: "lots"). Following Lint's UnexpectedRuntimeValue, the accepted
+    # types are type classes checked with isinstance, so type parameters and
+    # optionality aren't distinguished.
+    allowed = _TASK_HINT_TYPES.get(key)
+    if allowed is None or expr._type is None:
+        return  # unconstrained key, or type inference already failed on the expr
+    if not isinstance(expr.type, allowed + (Type.Any,)):
+        raise Error.StaticTypeMismatch(
+            expr,
+            allowed[0](),
+            expr.type,
+            message="task hint '{}' accepts {}".format(
+                key, " or ".join(ty.__name__ for ty in allowed)
+            ),
+        )
+
+
 #
 # Typechecking helper functions
 #
 
 
-def _calls(element: Union[Workflow, WorkflowSection]) -> Generator[Call, None, None]:
+def _calls(element: Workflow | WorkflowSection) -> Generator[Call, None, None]:
     # Yield each Call in the workflow, including those nested within scatter/conditional sections
     for ch in element.children:
         if isinstance(ch, Call):
@@ -1706,21 +2071,44 @@ def _calls(element: Union[Workflow, WorkflowSection]) -> Generator[Call, None, N
             yield from _calls(ch)
 
 
+def _uncallable_reasons(wf: Workflow) -> list[str]:
+    # Explain why wf can't be used as a subworkflow, for Error.UncallableWorkflow
+    reasons = []
+    if wf.outputs is None and wf.effective_outputs:
+        reasons.append("it lacks an output section")
+    # list the offending calls last, since the list itself is delimited by semicolons
+    details = [
+        "({} Ln {} Col {}) call {} missing required input(s) {}".format(
+            c.pos.abspath,
+            c.pos.line,
+            c.pos.column,
+            c.name,
+            ", ".join(b.name[(len(c.name) + 1) :] for b in c.required_inputs),
+        )
+        for c in wf.incomplete_calls
+    ]
+    if details:
+        reasons.append("its own calls have missing required inputs: " + "; ".join(details))
+    elif not wf.complete_calls:
+        reasons.append("its own calls have missing required inputs")
+    return reasons
+
+
 def _resolve_calls(doc: Document) -> None:
     # Resolve all calls in the workflow (descending into scatter & conditional
     # sections).
     if doc.workflow:
         with Error.multi_context() as errors:
             for c in _calls(doc.workflow):
-                errors.try1((lambda c: lambda: c.resolve(doc))(c))
+                errors.try1(c.resolve, doc)
 
 
 def _build_workflow_type_env(
     doc: Document,
     stdlib: StdLib.Base,
     check_quant: bool,
-    self: Optional[Union[Workflow, WorkflowSection]] = None,
-    outer_type_env: Optional[Env.Bindings[Type.Base]] = None,
+    self: Workflow | WorkflowSection | None = None,
+    outer_type_env: Env.Bindings[Type.Base] | None = None,
 ) -> None:
     # Populate each Workflow, Scatter, and Conditional object with its
     # _type_env attribute containing the type environment available in the body
@@ -1810,9 +2198,7 @@ def _build_workflow_type_env(
             elif not isinstance(self, Workflow):
                 raise Error.StrayInputDeclaration(
                     self,
-                    "unbound non-optional declaration {} {} inside scatter/conditional section".format(
-                        str(child.type), child.name
-                    ),
+                    f"unbound non-optional declaration {child.type!s} {child.name} inside scatter/conditional section",
                 )
 
     # finally, populate self._type_env with all our children
@@ -1825,7 +2211,7 @@ def _typecheck_workflow_body(
     doc: Document,
     stdlib: StdLib.Base,
     check_quant: bool,
-    self: Optional[Union[Workflow, WorkflowSection]] = None,
+    self: Workflow | WorkflowSection | None = None,
 ) -> bool:
     # following _resolve_calls() and _build_workflow_type_env(), typecheck all
     # the declaration expressions and call inputs
@@ -1838,16 +2224,11 @@ def _typecheck_workflow_body(
                 errors.try1(
                     _translate_struct_mismatch(
                         doc,
-                        (
-                            lambda child, type_env: (
-                                lambda: child.typecheck(
-                                    type_env,
-                                    stdlib,
-                                    check_quant=check_quant,
-                                    struct_types=doc._struct_types,
-                                )
-                            )
-                        )(child, self._type_env),
+                        child.typecheck,
+                        self._type_env,
+                        stdlib,
+                        check_quant=check_quant,
+                        struct_types=doc._struct_types,
                     )
                 )
             elif isinstance(child, Call):
@@ -1855,13 +2236,11 @@ def _typecheck_workflow_body(
                     errors.try1(
                         _translate_struct_mismatch(
                             doc,
-                            (
-                                lambda child, type_env: (
-                                    lambda: child.typecheck_input(
-                                        doc._struct_types, type_env, stdlib, check_quant=check_quant
-                                    )
-                                )
-                            )(child, self._type_env),
+                            child.typecheck_input,
+                            doc._struct_types,
+                            self._type_env,
+                            stdlib,
+                            check_quant=check_quant,
                         )
                     )
                     is False
@@ -1871,14 +2250,7 @@ def _typecheck_workflow_body(
                 if (
                     errors.try1(
                         _translate_struct_mismatch(
-                            doc,
-                            (
-                                lambda child: (
-                                    lambda: _typecheck_workflow_body(
-                                        doc, stdlib, check_quant, child
-                                    )
-                                )
-                            )(child),
+                            doc, _typecheck_workflow_body, doc, stdlib, check_quant, child
                         )
                     )
                     is False
@@ -1889,15 +2261,17 @@ def _typecheck_workflow_body(
     return complete_calls
 
 
-def _translate_struct_mismatch(doc: Document, stmt: Callable[[], Any]) -> Callable[[], Any]:
+def _translate_struct_mismatch(
+    doc: Document, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> Callable[[], T]:
     # When we get a StaticTypeMismatch error during workflow typechecking,
     # which involves a struct type imported from another document, the error
     # message may require translation from the struct type's original name
     # within in the imported document to its aliased name in the current
     # document.
-    def f(doc=doc, stmt=stmt):
+    def f() -> T:
         try:
-            return stmt()
+            return fn(*args, **kwargs)
         except Error.StaticTypeMismatch as exc:
             expected = exc.expected
             if isinstance(expected, Type.StructInstance):
@@ -1918,7 +2292,7 @@ def _translate_struct_mismatch(doc: Document, stmt: Callable[[], Any]) -> Callab
     return f
 
 
-def _expr_workflow_node_dependencies(expr: Optional[Expr.Base]) -> Iterable[str]:
+def _expr_workflow_node_dependencies(expr: Expr.Base | None) -> Iterable[str]:
     # Given some Expr within a workflow, yield the workflow node IDs of the referees of each
     # Expr.Ident subexpression. These referees can include
     #   - Decl: reference to a named value
@@ -1936,12 +2310,12 @@ def _expr_workflow_node_dependencies(expr: Optional[Expr.Base]) -> Iterable[str]
         yield from _expr_workflow_node_dependencies(ch)
 
 
-def _decl_dependency_matrix(decls: List[Decl]) -> Tuple[Dict[str, Decl], _util.AdjM[str]]:
+def _decl_dependency_matrix(decls: list[Decl]) -> tuple[dict[str, Decl], _util.AdjM[str]]:
     # Given decls (e.g. in a task), produce mapping of workflow node id to the objects, and the
     # AdjM of their dependencies (edge from o1 to o2 = o2 depends on o1)
     # IGNORES dependencies that aren't among decls to begin with (the task runtime omits decls that
     # are supplied/overriden by runtime inputs)
-    objs_by_id = dict((decl.workflow_node_id, decl) for decl in decls)
+    objs_by_id = {decl.workflow_node_id: decl for decl in decls}
     assert len(objs_by_id) == len(decls)
     adj: _util.AdjM = _util.AdjM()
 
@@ -1958,7 +2332,7 @@ def _decl_dependency_matrix(decls: List[Decl]) -> Tuple[Dict[str, Decl], _util.A
 
 def _workflow_dependency_matrix(
     workflow: Workflow,
-) -> Tuple[Dict[str, WorkflowNode], _util.AdjM[str]]:
+) -> tuple[dict[str, WorkflowNode], _util.AdjM[str]]:
     # Given workflow, produce mapping of workflow node id to each node, and the AdjM of their
     # dependencies (edge from o1 to o2 = o2 depends on o1). Considers each Scatter and Conditional
     # node a dependency of each of its body nodes.
@@ -1988,7 +2362,7 @@ def _workflow_dependency_matrix(
     return (objs_by_id, adj)
 
 
-def _detect_cycles(p: Tuple[Dict[str, WorkflowNode], _util.AdjM[str]]) -> None:
+def _detect_cycles(p: tuple[dict[str, WorkflowNode], _util.AdjM[str]]) -> None:
     # given the result of _dependency_matrix, detect if there exists a cycle
     # and if so, then raise WDL.Error.CircularDependencies with a relevant
     # SourceNode.
@@ -2015,9 +2389,7 @@ def _import_structs(doc: Document):
             if alias in imported_structs:
                 raise Error.MultipleDefinitions(
                     imp.pos,
-                    "struct type alias {} collides with another struct type in the imported document".format(
-                        alias
-                    ),
+                    f"struct type alias {alias} collides with another struct type in the imported document",
                 )
             try:
                 collider = doc.struct_typedefs[alias]
@@ -2065,7 +2437,7 @@ def _import_structs(doc: Document):
 def _resolve_struct_type(
     pos: Error.SourcePosition,
     ty: Type.StructInstance,
-    struct_types: Env.Bindings[Dict[str, Type.Base]],
+    struct_types: Env.Bindings[dict[str, Type.Base]],
 ):
     # On initial document construction, WDL.Type.StructInstance is not yet resolved to the struct
     # type definition. Here, we populate 'members' with the dict of member types and names given
@@ -2085,8 +2457,8 @@ def _resolve_struct_type(
 def _resolve_struct_types(
     pos: Error.SourcePosition,
     ty: Type.Base,
-    struct_types: Env.Bindings[Dict[str, Type.Base]],
-    members_dict_ids: Optional[List[int]] = None,
+    struct_types: Env.Bindings[dict[str, Type.Base]],
+    members_dict_ids: list[int] | None = None,
 ):
     members_dict_ids = members_dict_ids or []
     # resolve all StructInstance within a potentially compound type
@@ -2101,7 +2473,7 @@ def _resolve_struct_types(
 
 
 def _initialize_struct_typedefs(
-    struct_typedefs: Env.Bindings[StructTypeDef], struct_types: Env.Bindings[Dict[str, Type.Base]]
+    struct_typedefs: Env.Bindings[StructTypeDef], struct_types: Env.Bindings[dict[str, Type.Base]]
 ):
     # bootstrap struct typechecking: resolve all StructInstance members of the
     # struct types; also detect & error circular struct definitions
@@ -2132,36 +2504,36 @@ def _add_struct_instance_to_type_env(
     return ans
 
 
-def _check_serializable_map_keys(t: Type.Base, name: str, node: SourceNode) -> None:
-    # For any Map[K,V] in an input or output declaration, K must be coercible to & from String, so
+def _check_serializable_map_keys(t: Type.Base, context: str, node: SourceNode) -> None:
+    # For any Map[K,V] in a value that crosses the JSON boundary (an input or
+    # output declaration, a hint), K must be coercible to & from String, so
     # that it can be de/serialized as JSON.
     if isinstance(t, Type.Map):
         kt = t.item_type[0]
         if not kt.coerces(Type.String()) or not Type.String().coerces(kt):
             raise Error.ValidationError(
                 node,
-                f"{str(t)} may not be used in input/output {name} because the keys cannot be written to/from JSON",
+                f"{t!s} may not be used in {context} because the keys cannot be written to/from JSON",
             )
     for p in t.parameters:
-        _check_serializable_map_keys(p, name, node)
+        _check_serializable_map_keys(p, context, node)
 
 
-def _describe_struct_types(exe: Union[Task, Workflow]) -> Dict[str, str]:
+def _describe_struct_types(exe: Task | Workflow) -> dict[str, str]:
     """
     Traverse the task/workflow AST to find all struct types used; produce a mapping from struct
     name to its type_id (a string describing the struct's members, independent of the struct name,
     as the latter can differ across documents).
     """
     structs = {}
-    items: List[Any] = list(exe.children)
+    items: list[Any] = list(exe.children)
     while items:
         item = items.pop()
         if isinstance(item, Type.StructInstance):
             structs[item.type_name] = item.type_id
         elif isinstance(item, Type.Base):
             # descent into compound types so we'll cover e.g. Array[MyStructType]
-            for par_ty in item.parameters:
-                items.append(par_ty)
+            items.extend(item.parameters)
         elif isinstance(item, Expr.Base):
             # descent into expressions to find struct literals
             if isinstance(item, Expr.Struct):
@@ -2180,8 +2552,8 @@ def _describe_struct_types(exe: Union[Task, Workflow]) -> Dict[str, str]:
 
 
 def _source_excerpt(
-    doc: Document, pos: SourcePosition, literals: Optional[List[SourcePosition]] = None
-) -> List[str]:
+    doc: Document, pos: SourcePosition, literals: list[SourcePosition] | None = None
+) -> list[str]:
     """
     Excerpt the document's source lines indicated by pos : WDL.SourcePosition. Delete comments,
     blank lines, and leading/trailing whitespace from each line -- except those indicated by
@@ -2189,7 +2561,7 @@ def _source_excerpt(
     """
     literals = literals if literals else []
 
-    def clean(line: int, column: int = 1, end_column: Optional[int] = None) -> List[str]:
+    def clean(line: int, column: int = 1, end_column: int | None = None) -> list[str]:
         literal = next(
             (True for lit in literals if line >= lit.line and line <= lit.end_line), False
         )

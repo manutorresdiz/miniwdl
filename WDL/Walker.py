@@ -1,5 +1,6 @@
 # pylint: disable=assignment-from-no-return
-from typing import Any, List, Optional
+from typing import Any
+
 from . import Error, Expr, Tree, Type
 
 
@@ -7,7 +8,8 @@ class Base:
     """
     Helper base class for traversing the WDL abstract syntax tree. When called
     on a node, invokes the appropriate method (document, workflow, call,
-    scatter, conditional, decl, task). The base implementations of these
+    scatter, conditional, decl, task, hints_object, io_hints). The base
+    implementations of these
     methods recurse into the node's "children." Overriding subclasses can thus
     invoke their super at the appropriate point for preorder or postorder
     traversal (or omit super to prevent further descent).
@@ -36,7 +38,7 @@ class Base:
         self.auto_descend = auto_descend
         self.descend_imports = descend_imports
 
-    def __call__(self, obj: Error.SourceNode, descend: Optional[bool] = None) -> Any:
+    def __call__(self, obj: Error.SourceNode, descend: bool | None = None) -> Any:
         ans = None
         if isinstance(obj, Tree.Document):
             ans = self.document(obj)
@@ -56,6 +58,10 @@ class Base:
             ans = self.task(obj)
         elif isinstance(obj, Tree.StructTypeDef):
             ans = self.struct_typedef(obj)
+        elif isinstance(obj, Tree.HintsObject):
+            ans = self.hints_object(obj)
+        elif isinstance(obj, Tree.IOHints):
+            ans = self.io_hints(obj)
         elif isinstance(obj, Expr.Base):
             ans = self.expr(obj)
         else:
@@ -101,6 +107,12 @@ class Base:
     def struct_typedef(self, obj: Tree.StructTypeDef) -> Any:
         self._descend(obj)
 
+    def hints_object(self, obj: Tree.HintsObject) -> Any:
+        self._descend(obj)
+
+    def io_hints(self, obj: Tree.IOHints) -> Any:
+        self._descend(obj)
+
     def expr(self, obj: Expr.Base) -> Any:
         self._descend(obj)
 
@@ -112,9 +124,9 @@ class Multi(Base):
     works with ``auto_descend=True`` walkers.
     """
 
-    _walkers: List[Base]
+    _walkers: list[Base]
 
-    def __init__(self, walkers: List[Base], descend_imports: bool = True) -> None:
+    def __init__(self, walkers: list[Base], descend_imports: bool = True) -> None:
         for w in walkers:
             assert w.auto_descend
         self._walkers = walkers
@@ -156,6 +168,14 @@ class Multi(Base):
         for w in self._walkers:
             w.struct_typedef(obj)
 
+    def hints_object(self, obj: Tree.HintsObject) -> Any:
+        for w in self._walkers:
+            w.hints_object(obj)
+
+    def io_hints(self, obj: Tree.IOHints) -> Any:
+        for w in self._walkers:
+            w.io_hints(obj)
+
     def expr(self, obj: Expr.Base) -> Any:
         for w in self._walkers:
             w.expr(obj)
@@ -174,10 +194,16 @@ class SetParents(Base):
 
     On Decl, the contaning Task, Workflow, Scatter, or Conditional.
 
-    On each Expr, the containing Expr, Decl, Call, Scatter, Conditional, Task.
+    On HintsObject and IOHints, the containing Task, Workflow, HintsObject,
+    or IOHints.
+
+    On each Expr, the containing Expr, Decl, Call, Scatter, Conditional,
+    HintsObject, IOHints, or Task.
     """
 
-    _parent_stack: List[Error.SourceNode] = []
+    def __init__(self) -> None:
+        super().__init__()
+        self._parent_stack: list[Error.SourceNode] = []
 
     def document(self, obj: Tree.Document) -> None:
         super().document(obj)
@@ -193,7 +219,9 @@ class SetParents(Base):
             obj.workflow.parent = obj
 
     def workflow(self, obj: Tree.Workflow) -> None:
+        self._parent_stack.append(obj)
         super().workflow(obj)
+        self._parent_stack.pop()
         obj.parent = None
         for elt in (obj.inputs or []) + obj.body + (obj.outputs or []):
             elt.parent = obj  # type: ignore
@@ -231,6 +259,18 @@ class SetParents(Base):
         self._parent_stack.append(obj)
         super().decl(obj)
         self._parent_stack.pop()
+
+    def hints_object(self, obj: Tree.HintsObject) -> None:
+        self._parent_stack.append(obj)
+        super().hints_object(obj)
+        self._parent_stack.pop()
+        obj.parent = self._parent_stack[-1]
+
+    def io_hints(self, obj: Tree.IOHints) -> None:
+        self._parent_stack.append(obj)
+        super().io_hints(obj)
+        self._parent_stack.pop()
+        obj.parent = self._parent_stack[-1]
 
     def expr(self, obj: Expr.Base) -> None:
         self._parent_stack.append(obj)

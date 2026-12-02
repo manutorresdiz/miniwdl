@@ -5,7 +5,6 @@ Feedback and contributions to miniwdl are welcome, via issues and pull requests 
 * [Online documentation](https://miniwdl.readthedocs.io/en/latest/) includes several "codelab" tutorials to start with
 * The [Project board](https://github.com/chanzuckerberg/miniwdl/projects/1) shows our current prioritization of [issues](https://github.com/chanzuckerberg/miniwdl/issues)
 * [Starter issues](https://github.com/chanzuckerberg/miniwdl/issues?q=is%3Aopen+is%3Aissue+label%3Astarter) are suitable entry points for new contributors
-* [Pull request template](https://github.com/chanzuckerberg/miniwdl/blob/main/.github/pull_request_template.md) includes a preparation checklist
 
 ## Development environment
 
@@ -17,6 +16,8 @@ To set up your Linux development environment,
 4. Try `python3 -m WDL run_self_test` to test the configuration
 
 Generally, `python3 -m WDL ...` invokes the equivalent of the `miniwdl ...` entry point for the local source tree. Another option is to `pip3 install .` to install the `miniwdl` entry point with the current code revision.
+
+Published PyPI wheels and conda packages install without this source-build step. Installing from a local source tree uses `pyproject.toml` build isolation and may fail with old distro packaging tools, e.g. stock Ubuntu 22.04 `python3-pip` can combine its system `setuptools` with a newer `setuptools_scm` and fail during build metadata. If `pip3 install .` or `pip3 install '.[dev]'` fails in `setuptools_scm` while building from source, use a virtual environment with current packaging tools, or first run `python3 -m pip install --user --upgrade pip` and then retry with `python3 -m pip`.
 
 The Makefile has a few typical flows:
 
@@ -59,7 +60,7 @@ miniwdl is structured around a few key components:
 1.  **Runtime (`WDL/runtime/`):** The core execution engine.  It includes logic for task scheduling, resource management, input/output handling, and containerization.  Key submodules here include:
     *   `task.py`: Handles execution of individual WDL tasks.
     *   `workflow.py`: Manages workflow-level execution, including scatter and conditional sections.
-    *   `backend/`:  Contains different containerization backends (Docker Swarm, Singularity, Podman, udocker).
+    *   `backend/`:  Contains different containerization backends (Docker Swarm, Apptainer/Singularity, Podman, udocker).
     *   `cache.py`: Checks if the outputs of a task call, given its specific inputs, have already been computed; if so, reuse the cached outputs instead of re-running the task.
     *   `download.py`: Handles downloading input files from URIs.
 1.  **Command Line Interface (`WDL/CLI.py`, `WDL/__main__.py`):** Provides the command-line interface for interacting with miniwdl (e.g., `miniwdl run`, `miniwdl check`).
@@ -95,10 +96,10 @@ This directory contains the runtime implementation for executing WDL tasks and w
 *   **`__init__.py`:** Provides the `run()` function, the main entry point for executing a WDL task or workflow.
 *   **`_statusbar.py`:**  Implements the status bar displayed during workflow execution (showing progress, resource usage, etc.).
 *   **`backend/`:**  This subdirectory contains implementations of different containerization backends.
-    *   **`cli_subprocess.py`:**  Abstract base class for container backends that use command-line subprocesses (Docker Swarm, Singularity, Podman, udocker).
+    *   **`cli_subprocess.py`:**  Abstract base class for container backends that use command-line subprocesses (Docker Swarm, Apptainer/Singularity, Podman, udocker).
     *   **`docker_swarm.py`:**  Implementation using Docker Swarm.
     *   **`podman.py`:** Implementation using Podman.
-    *   **`singularity.py`:** Implementation using Singularity.
+    *   **`singularity.py`:** Implementation using Apptainer (formerly Singularity).
     *   **`udocker.py`:** Implementation using udocker.
 *   **`cache.py`:**  Implements call caching logic.
 *   **`config.py`:** Handles loading and parsing of the configuration file (`miniwdl.cfg`).

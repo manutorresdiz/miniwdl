@@ -8,18 +8,19 @@ Each value is represented by an instance of a Python class inheriting from
    :top-classes: WDL.Value.Base
 """
 
-import json
-import copy
 import base64
+import copy
 import hashlib
 import itertools
+import json
 import os
 import posixpath
 import threading
 from abc import ABC
-from typing import Any, List, Optional, Tuple, Dict, Iterable, Union, Callable, Set, TYPE_CHECKING
-from contextlib import suppress
-from . import Error, Type, Env
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any
+
+from . import Env, Error, Type
 
 if TYPE_CHECKING:
     from . import Expr
@@ -61,9 +62,9 @@ class Base(ABC):
     value: Any
     """The "raw" Python value"""
 
-    _expr: "Optional[Expr.Base]"
+    _expr: "Expr.Base | None"
 
-    def __init__(self, type: Type.Base, value: Any, expr: "Optional[Expr.Base]" = None) -> None:
+    def __init__(self, type: Type.Base, value: Any, expr: "Expr.Base | None" = None) -> None:
         assert isinstance(type, Type.Base)
         self.type = type
         if self.type.optional and not isinstance(self, Null):
@@ -84,10 +85,10 @@ class Base(ABC):
         return json.dumps(self.json)
 
     @property
-    def expr(self) -> "Optional[Expr.Base]":
+    def expr(self) -> "Expr.Base | None":
         """
         Reference to the WDL expression that generated this value, if it originated
-        from ``WDL.Expr.eval``
+        from :meth:`WDL.Expr.Base.eval`
         """
         return self._expr
 
@@ -104,12 +105,12 @@ class Base(ABC):
                     desc._expr = rhs
                     stack.extend(desc2 for desc2 in desc.children)
 
-    def coerce(self, desired_type: Optional[Type.Base] = None) -> "Base":
+    def coerce(self, desired_type: Type.Base | None = None) -> "Base":
         """
         Coerce the value to the desired type and return it. Types should be
         checked statically on ``WDL.Expr.Base`` prior to evaluation.
 
-        :raises: ReferenceError for a null value and non-optional type
+        :raises WDL.Error.InputError: if the value can't be coerced to the desired type
         """
         if isinstance(desired_type, Type.String):
             return String(str(self), self.expr)
@@ -121,17 +122,19 @@ class Base(ABC):
             return Array(desired_type.item_type, [self.coerce(desired_type.item_type)], self.expr)
         if desired_type and not self.type.coerces(desired_type):
             # owing to static type-checking, this path should arise only rarely e.g. read_json()
-            raise Error.InputError(f"cannot coerce {str(self.type)} to {str(desired_type)}")
+            raise Error.InputError(f"cannot coerce '{self.type}' to '{desired_type}'")
         return self
 
-    def expect(self, desired_type: Optional[Type.Base] = None) -> "Base":
+    def expect(self, desired_type: Type.Base | None = None) -> "Base":
         """Alias for coerce"""
         return self.coerce(desired_type)
 
     @property
     def json(self) -> Any:
-        """Return a value representation which can be serialized to JSON using ``json.dumps``"""
-        """(str, int, float, list, dict, or null)"""
+        """
+        Return a value representation which can be serialized to JSON using ``json.dumps`` (str,
+        int, float, list, dict, or null)
+        """
         return self.value
 
     @property
@@ -142,27 +145,27 @@ class Base(ABC):
 class Boolean(Base):
     """``value`` has Python type ``bool``"""
 
-    def __init__(self, value: bool, expr: "Optional[Expr.Base]" = None) -> None:
+    def __init__(self, value: bool, expr: "Expr.Base | None" = None) -> None:
         super().__init__(Type.Boolean(), value, expr)
 
 
 class Float(Base):
     """``value`` has Python type ``float``"""
 
-    def __init__(self, value: float, expr: "Optional[Expr.Base]" = None) -> None:
+    def __init__(self, value: float, expr: "Expr.Base | None" = None) -> None:
         super().__init__(Type.Float(), value, expr)
 
     def __str__(self) -> str:
-        return "{:.6f}".format(self.value)
+        return f"{self.value:.6f}"
 
 
 class Int(Base):
     """``value`` has Python type ``int``"""
 
-    def __init__(self, value: int, expr: "Optional[Expr.Base]" = None) -> None:
+    def __init__(self, value: int, expr: "Expr.Base | None" = None) -> None:
         super().__init__(Type.Int(), value, expr)
 
-    def coerce(self, desired_type: Optional[Type.Base] = None) -> Base:
+    def coerce(self, desired_type: Type.Base | None = None) -> Base:
         """"""
         if isinstance(desired_type, Type.Float):
             return Float(float(self.value), self.expr)
@@ -173,12 +176,12 @@ class String(Base):
     """``value`` has Python type ``str``"""
 
     def __init__(
-        self, value: str, expr: "Optional[Expr.Base]" = None, subtype: Optional[Type.Base] = None
+        self, value: str, expr: "Expr.Base | None" = None, subtype: Type.Base | None = None
     ) -> None:
         subtype = subtype or Type.String()
         super().__init__(subtype, value, expr)
 
-    def coerce(self, desired_type: Optional[Type.Base] = None) -> Base:
+    def coerce(self, desired_type: Type.Base | None = None) -> Base:
         """"""
         if isinstance(desired_type, Type.String):
             return String(self.value, self.expr)
@@ -192,7 +195,7 @@ class String(Base):
             if isinstance(desired_type, Type.Float):
                 return Float(float(self.value), self.expr)
         except ValueError as exn:
-            msg = f"coercing String to {desired_type}: {exn}"
+            msg = f"coercing 'String' to '{desired_type}': {exn}"
             raise Error.EvalError(self.expr, msg) if self.expr else Error.RuntimeError(msg)
         return super().coerce(desired_type)
 
@@ -200,7 +203,7 @@ class String(Base):
 class File(String):
     """``value`` has Python type ``str``"""
 
-    def __init__(self, value: str, expr: "Optional[Expr.Base]" = None) -> None:
+    def __init__(self, value: str, expr: "Expr.Base | None" = None) -> None:
         if value != value.rstrip("/"):
             raise Error.InputError("WDL.Value.File invalid path: " + value)
         value = _canonicalize_local_path(value, directory=False)
@@ -210,7 +213,7 @@ class File(String):
 class Directory(String):
     """``value`` has Python type ``str``"""
 
-    def __init__(self, value: str, expr: "Optional[Expr.Base]" = None) -> None:
+    def __init__(self, value: str, expr: "Expr.Base | None" = None) -> None:
         # WDL 1.2 Path Canonicalization and Validation specifies that, for Directory values,
         # trailing directory separators are removed. Preserve "/" itself as the filesystem root.
         value = _canonicalize_local_path(value, directory=True)
@@ -220,11 +223,11 @@ class Directory(String):
 class Array(Base):
     """``value`` is a Python ``list`` of other ``WDL.Value.Base`` instances"""
 
-    value: List[Base]
+    value: list[Base]
     type: Type.Array
 
     def __init__(
-        self, item_type: Type.Base, value: List[Base], expr: "Optional[Expr.Base]" = None
+        self, item_type: Type.Base, value: list[Base], expr: "Expr.Base | None" = None
     ) -> None:
         self.value = []
         self.type = Type.Array(item_type, nonempty=(len(value) > 0))
@@ -243,7 +246,7 @@ class Array(Base):
     def children(self) -> Iterable[Base]:
         return self.value
 
-    def coerce(self, desired_type: Optional[Type.Base] = None) -> Base:
+    def coerce(self, desired_type: Type.Base | None = None) -> Base:
         """"""
         if isinstance(desired_type, Type.Array):
             if desired_type.nonempty and not self.value:
@@ -264,14 +267,16 @@ class Array(Base):
 
 
 class Map(Base):
-    value: List[Tuple[Base, Base]]
+    """``value`` is a Python ``list`` of (key, value) ``tuple`` pairs of ``WDL.Value.Base``"""
+
+    value: list[tuple[Base, Base]]
     type: Type.Map
 
     def __init__(
         self,
-        item_type: Tuple[Type.Base, Type.Base],
-        value: List[Tuple[Base, Base]],
-        expr: "Optional[Expr.Base]" = None,
+        item_type: tuple[Type.Base, Type.Base],
+        value: list[tuple[Base, Base]],
+        expr: "Expr.Base | None" = None,
     ) -> None:
         self.value = []
         self.type = Type.Map(item_type)
@@ -282,12 +287,12 @@ class Map(Base):
         """"""
         ans = {}
         if not self.type.item_type[0].coerces(Type.String()):
-            msg = f"cannot write {str(self.type)} to JSON"
+            msg = f"cannot write {self.type!s} to JSON"
             raise (Error.EvalError(self.expr, msg) if self.expr else Error.RuntimeError(msg))
         for k, v in self.value:
             kstr = k.coerce(Type.String()).value
             if kstr in ans:
-                msg = f"cannot write {str(self.type)} to JSON; colliding string key {json.dumps(kstr)}"
+                msg = f"cannot write {self.type!s} to JSON; colliding string key {json.dumps(kstr)}"
                 raise (Error.EvalError(self.expr, msg) if self.expr else Error.RuntimeError(msg))
             ans[kstr] = v.json
         return ans
@@ -304,7 +309,7 @@ class Map(Base):
             yield k
             yield v
 
-    def coerce(self, desired_type: Optional[Type.Base] = None) -> Base:
+    def coerce(self, desired_type: Type.Base | None = None) -> Base:
         """"""
         if isinstance(desired_type, Type.Map) and desired_type != self.type:
             return Map(
@@ -323,7 +328,7 @@ class Map(Base):
                 Type.Map(
                     self.type.item_type,
                     self.type.optional,
-                    set(kv[0].coerce(Type.String()).value for kv in self.value),
+                    {kv[0].coerce(Type.String()).value for kv in self.value},
                 ).check(desired_type)
             except TypeError as exn:
                 msg = "unusable runtime struct initializer"
@@ -348,7 +353,7 @@ class Map(Base):
                     # some coercions that typecheck could still fail, e.g. String to Int
                     msg = (
                         "runtime type mismatch initializing "
-                        f"{desired_type.members[ks]} {ks} member of struct {desired_type.type_name}"
+                        f"'{desired_type.members[ks]}' member '{ks}' of struct '{desired_type.type_name}'"
                     ) + ((": " + exc.args[0]) if exc.args else "")
                     raise (
                         Error.EvalError(
@@ -363,15 +368,17 @@ class Map(Base):
 
 
 class Pair(Base):
-    value: Tuple[Base, Base]
+    """``value`` is a Python ``tuple`` of two ``WDL.Value.Base`` instances"""
+
+    value: tuple[Base, Base]
     type: Type.Pair
 
     def __init__(
         self,
         left_type: Type.Base,
         right_type: Type.Base,
-        value: Tuple[Base, Base],
-        expr: "Optional[Expr.Base]" = None,
+        value: tuple[Base, Base],
+        expr: "Expr.Base | None" = None,
     ) -> None:
         self.value = value
         self.type = Type.Pair(left_type, right_type)
@@ -391,7 +398,7 @@ class Pair(Base):
         yield self.value[0]
         yield self.value[1]
 
-    def coerce(self, desired_type: Optional[Type.Base] = None) -> Base:
+    def coerce(self, desired_type: Type.Base | None = None) -> Base:
         """"""
         if isinstance(desired_type, Type.Pair) and desired_type != self.type:
             return Pair(
@@ -408,12 +415,12 @@ class Pair(Base):
 
 class Null(Base):
     """Represents the missing value which optional inputs may take.
-    ``type`` and ``value`` are both None."""
+    ``value`` is None and ``type`` is ``WDL.Type.Any(null=True)``."""
 
-    def __init__(self, expr: "Optional[Expr.Base]" = None) -> None:
+    def __init__(self, expr: "Expr.Base | None" = None) -> None:
         super().__init__(Type.Any(null=True), None, expr)
 
-    def coerce(self, desired_type: Optional[Type.Base] = None) -> Base:
+    def coerce(self, desired_type: Type.Base | None = None) -> Base:
         """"""
         if desired_type and not desired_type.optional and not isinstance(desired_type, Type.Any):
             if isinstance(desired_type, (Type.File, Type.Directory)):
@@ -444,18 +451,20 @@ class Null(Base):
 
 
 class Struct(Base):
-    value: Dict[str, Base]
+    """``value`` is a Python ``dict`` mapping member names to ``WDL.Value.Base`` instances"""
+
+    value: dict[str, Base]
 
     # records the names of any extraneous keys that were present in the JSON/Map/Object from which
     # this struct was initialized
-    extra: Set[str]
+    extra: set[str]
 
     def __init__(
         self,
-        type: Union[Type.Object, Type.StructInstance],
-        value: Dict[str, Base],
-        expr: "Optional[Expr.Base]" = None,
-        extra: Optional[Set[str]] = None,
+        type: Type.Object | Type.StructInstance,
+        value: dict[str, Base],
+        expr: "Expr.Base | None" = None,
+        extra: set[str] | None = None,
     ) -> None:
         # type may be Object for the transient evaluation of an object literal or read_json(); we
         # expect it to be coerced to a StructInstance in short order.
@@ -471,14 +480,14 @@ class Struct(Base):
         self.extra = extra or set()
         super().__init__(type, value, expr)
 
-    def coerce(self, desired_type: Optional[Type.Base] = None) -> Base:
+    def coerce(self, desired_type: Type.Base | None = None) -> Base:
         """"""
         if isinstance(desired_type, Type.StructInstance):
             return self._coerce_to_struct(desired_type)
         if isinstance(desired_type, Type.Map):
             return self._coerce_to_map(desired_type)
         if not isinstance(desired_type, (Type.Any, Type.Object)):
-            self._eval_error(f"cannot coerce struct to {desired_type}")
+            self._eval_error(f"cannot coerce struct to '{desired_type}'")
         # Object coercion is a no-op because we expect a further coercion to StructInstance to
         # follow in short order, providing the expected member types.
         return self
@@ -508,16 +517,17 @@ class Struct(Base):
                 except Error.RuntimeError as exc:
                     # some coercions that typecheck could still fail, e.g. String to Int; note the
                     # offending member, taking care not to obscure it if the struct is nested
-                    msg = ""
-                    if exc.args:
-                        if "member of struct" in exc.args[0]:
-                            raise
-                        msg = ": " + exc.args[0]
+                    if Error._has_value_path(exc):
+                        # an inner member already described the failure; just extend its path
+                        Error._extend_value_path(exc, f".{k}")
+                        raise
+                    msg = ": " + exc.args[0] if exc.args else ""
                     msg = (
                         "runtime type mismatch initializing "
-                        f"{desired_type.members[k]} {k} member of struct {desired_type.type_name}"
+                        f"'{desired_type.members[k]}' member '{k}' of struct"
+                        f" '{desired_type.type_name}'"
                     ) + msg
-                    self._eval_error(msg)
+                    self._eval_error(msg, value_path=[])
         return Struct(desired_type, members, expr=self.expr, extra=extra)
 
     def _coerce_to_map(self, desired_type: Type.Map) -> Map:
@@ -525,7 +535,7 @@ class Struct(Base):
         assert isinstance(self.type, Type.Object)
         key_type = desired_type.item_type[0]
         if not Type.String().coerces(key_type):
-            self._eval_error(f"cannot coerce struct member names to {desired_type} keys")
+            self._eval_error(f"cannot coerce struct member names to '{desired_type}' keys")
         value_type = desired_type.item_type[1]
         entries = []
         for k, v in self.value.items():
@@ -535,31 +545,45 @@ class Struct(Base):
                 try:
                     map_key = String(k).coerce(key_type)
                 except Error.RuntimeError:
-                    self._eval_error(f"cannot coerce struct member name {k} to {desired_type} key")
-                if self.type.members[k].coerces(value_type):
-                    with suppress(Error.RuntimeError):
-                        map_value = v.coerce(value_type)
-                if map_value is None:
+                    self._eval_error(f"cannot coerce member name '{k}' to '{desired_type}' key")
+                if not self.type.members[k].coerces(value_type):
+                    # no coercion to attempt, so the member's type is the whole explanation
                     self._eval_error(
-                        "cannot coerce struct member"
-                        f" {self.type.members[k]} {k} to {value_type} map value"
+                        f"cannot coerce member '{k}' of type '{self.type.members[k]}'"
+                        f" to '{value_type}' map value"
+                    )
+                try:
+                    map_value = v.coerce(value_type)
+                except Error.RuntimeError as exc:
+                    # the coercion typechecked but this value failed it: the reason lies within the
+                    # member, so keep it (and any route into it) rather than reporting a type clash
+                    self._eval_error(
+                        f"cannot coerce member '{k}' to '{value_type}' map value"
+                        + ((": " + exc.args[0]) if exc.args else ""),
+                        value_path=exc.value_path or [],
                     )
                 assert map_key and map_value
                 entries.append((map_key, map_value))
         return Map(desired_type.item_type, entries)
 
-    def _eval_error(self, msg: str) -> None:
-        raise (
+    def _eval_error(self, msg: str, value_path: list[str] | None = None) -> None:
+        # Pass value_path when msg names the member that failed, so that enclosing structs add only
+        # the route to it rather than re-framing: [] locates the error without contributing a
+        # segment, and a non-empty list carries a route inherited from within the member.
+        exn = (
             Error.EvalError(
                 self.expr,
                 msg,
             )
             if self.expr
             else Error.RuntimeError(msg)
-        ) from None
+        )
+        if value_path is not None:
+            exn.value_path = value_path
+        raise exn from None
 
     def __str__(self) -> Any:
-        return "{" + ", ".join(f"{k}: {str(v)}" for k, v in self.value.items()) + "}"
+        return "{" + ", ".join(f"{k}: {v!s}" for k, v in self.value.items()) + "}"
 
     @property
     def json(self) -> Any:
@@ -579,7 +603,7 @@ def from_json(type: Type.Base, value: Any) -> Base:
     Instantiate a WDL value of the specified type from a parsed JSON value (str, int, float, list,
     dict, or null).
 
-    If type is :class:`WDL.Type.Any()`, attempts to infer a WDL type & value from the JSON's
+    If type is :class:`WDL.Type.Any`, attempts to infer a WDL type & value from the JSON's
     intrinsic types. This isn't ideal; for example, Files can't be distinguished from Strings, and
     JSON lists and dicts with heterogeneous item types may give undefined results.
 
@@ -600,19 +624,22 @@ def from_json(type: Type.Base, value: Any) -> Base:
     if isinstance(type, (Type.String, Type.Any)) and isinstance(value, str):
         return String(value)
     if isinstance(type, Type.Array) and isinstance(value, list):
-        return Array(type.item_type, [from_json(type.item_type, item) for item in value])
+        return Array(
+            type.item_type,
+            [_from_json_at(type.item_type, item, f"[{i}]") for i, item in enumerate(value)],
+        )
     if (
         isinstance(type, Type.Pair)
         and isinstance(value, dict)
-        and set(v.lower() for v in value.keys()) == {"left", "right"}
+        and {v.lower() for v in value} == {"left", "right"}
     ):
         lowercased_value = {k.lower(): v for k, v in value.items()}
         return Pair(
             type.left_type,
             type.right_type,
             (
-                from_json(type.left_type, lowercased_value["left"]),
-                from_json(type.right_type, lowercased_value["right"]),
+                _from_json_at(type.left_type, lowercased_value["left"], ".left"),
+                _from_json_at(type.right_type, lowercased_value["right"], ".right"),
             ),
         )
     if (
@@ -623,18 +650,28 @@ def from_json(type: Type.Base, value: Any) -> Base:
         items = []
         for k, v in value.items():
             assert isinstance(k, str)
-            items.append((String(k).coerce(type.item_type[0]), from_json(type.item_type[1], v)))
+            items.append(
+                (
+                    String(k).coerce(type.item_type[0]),
+                    _from_json_at(type.item_type[1], v, f"[{json.dumps(k)}]"),
+                )
+            )
         return Map(type.item_type, items)
     if (
         isinstance(type, Type.StructInstance)
         and isinstance(value, dict)
         and type.members is not None
     ):
-        for k, ty in type.members.items():
-            if k not in value and not ty.optional:
-                raise Error.InputError(
-                    f"initializer for struct {str(type)} omits required field(s)"
-                )
+        missing = [k for k, ty in type.members.items() if k not in value and not ty.optional]
+        if missing:
+            msg = f"initializer for struct '{type}' omits required field(s): " + ", ".join(
+                f"'{k}'" for k in missing
+            )
+            unknown = [k for k in value if k not in type.members]
+            if unknown:
+                # often the actual mistake is a misspelled field name, which this diagnoses
+                msg += "; unknown field(s): " + ", ".join(f"'{k}'" for k in unknown)
+            raise Error.InputError(msg)
         members = {}
         extra = set()
         for k, v in value.items():
@@ -642,17 +679,33 @@ def from_json(type: Type.Base, value: Any) -> Base:
             if k not in type.members:
                 extra.add(k)
             else:
-                try:
-                    members[k] = from_json(type.members[k], v)
-                except Error.InputError:
-                    raise Error.InputError(
-                        f"couldn't initialize struct {str(type)} {type.members[k]} {k} from {json.dumps(v)}"
-                    ) from None
+                members[k] = _from_json_at(type.members[k], v, f".{k}")
         # Struct.__init__ will populate null for any omitted optional members
         return Struct(type, members, extra=extra)
     if type.optional and value is None:
         return Null()
-    raise Error.InputError(f"couldn't construct {str(type)} from {json.dumps(value)}")
+    raise Error.InputError(f"couldn't construct '{type}' from {_abbreviate_json(value)}")
+
+
+def _from_json_at(type: Type.Base, value: Any, segment: str) -> Base:
+    """
+    from_json() on a component of an enclosing value, noting the component's location on any error
+    so that the innermost reason is reported alongside the full path to it.
+    """
+    try:
+        return from_json(type, value)
+    except Error.InputError as exn:
+        Error._extend_value_path(exn, segment)
+        raise
+
+
+def _abbreviate_json(value: Any, limit: int = 160) -> str:
+    """
+    Render a JSON value for an error message, truncating it if long. The path reported alongside
+    identifies the location precisely, so a huge blob adds nothing but noise.
+    """
+    ans = json.dumps(value)
+    return ans if len(ans) <= limit else ans[:limit] + "..."
 
 
 def _infer_from_json(
@@ -714,7 +767,7 @@ def _infer_from_json(
     raise Error.InputError(f"couldn't construct value from: {json.dumps(j)}")
 
 
-def rewrite_paths(v: Base, f: Callable[[Union[File, Directory]], Optional[str]]) -> Base:
+def rewrite_paths(v: Base, f: Callable[[File | Directory], str | None]) -> Base:
     """
     Produce a deep copy of the given Value with all File & Directory paths (including those nested
     inside compound Values) rewritten by the given function. The function may return None to
@@ -733,7 +786,7 @@ def rewrite_paths(v: Base, f: Callable[[Union[File, Directory]], Optional[str]])
                 w.value = File(fw, w.expr).value
         # recursive descent into compound Values
         elif isinstance(w.value, list):
-            value2: List[Any] = []
+            value2: list[Any] = []
             for elt in w.value:
                 if isinstance(elt, tuple):
                     assert len(elt) == 2 and all(isinstance(x, Base) for x in elt)
@@ -759,7 +812,7 @@ def rewrite_paths(v: Base, f: Callable[[Union[File, Directory]], Optional[str]])
 
 
 def rewrite_env_paths(
-    env: Env.Bindings[Base], f: Callable[[Union[File, Directory]], Optional[str]]
+    env: Env.Bindings[Base], f: Callable[[File | Directory], str | None]
 ) -> Env.Bindings[Base]:
     """
     Produce a deep copy of the given Value Env with all File & Directory paths rewritten by the
@@ -768,7 +821,7 @@ def rewrite_env_paths(
     return env.map(lambda binding: Env.Binding(binding.name, rewrite_paths(binding.value, f)))
 
 
-def rewrite_files(v: Base, f: Callable[[str], Optional[str]]) -> Base:
+def rewrite_files(v: Base, f: Callable[[str], str | None]) -> Base:
     """
     Produce a deep copy of the given Value with all File names rewritten by the given function
     (including Files nested inside compound Values).
@@ -780,7 +833,7 @@ def rewrite_files(v: Base, f: Callable[[str], Optional[str]]) -> Base:
 
 
 def rewrite_env_files(
-    env: Env.Bindings[Base], f: Callable[[str], Optional[str]]
+    env: Env.Bindings[Base], f: Callable[[str], str | None]
 ) -> Env.Bindings[Base]:
     """
     Produce a deep copy of the given Value Env with all File names rewritten by the given function.
