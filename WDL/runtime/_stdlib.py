@@ -15,6 +15,7 @@ from . import config
 from ._io_helpers import _resolve_workflow_path, resolve_source_relative_path
 from .cache import CallCache, CallCacheAddPaths, digest_inputs
 from .download import able as downloadable
+from .download import check_allowed as check_download_allowed
 from .error import OutputError
 
 if TYPE_CHECKING:
@@ -248,6 +249,7 @@ class WorkflowStdLib(StdLib.Base):
     def _devirtualize_filename(self, filename: str) -> str:
         directory = filename.endswith("/")
         if downloadable(self.cfg, filename, directory=directory):
+            check_download_allowed(self.cfg, filename)
             cached = self.cache.get_download(filename)
             if cached:
                 return cached

@@ -348,6 +348,49 @@ Int count = 12
             self.assertEqual(cached, cache.get_download(uri_canonical, directory=True))
             self.assertTrue(os.path.isdir(cached))
 
+    def _allowlist_cfg(self, contents, **extra):
+        fn = os.path.join(self._dir, "prefixes.txt")
+        if contents is not None:
+            with open(fn, "w") as outfile:
+                outfile.write(contents)
+        cfg = WDL.runtime.config.Loader(self.logger, [])
+        cfg.override({"download_allowlist": {"prefixes_file": fn, **extra}})
+        return cfg
+
+    def test_download_allowlist(self):
+        cfg = WDL.runtime.config.Loader(self.logger, [])
+        runtime_download.check_allowed(cfg, "s3://anything/x")  # disabled by default
+
+        cfg = self._allowlist_cfg("# comment\n\ns3://ok-bucket/data/\ngs://gok/\n")
+        for uri in ("s3://ok-bucket/data/a.txt", "gs://gok/b", "https://example.com/x"):
+            runtime_download.check_allowed(cfg, uri)
+        for uri in (
+            "s3://other/data/a.txt",
+            "s3://ok-bucket/other/a.txt",
+            "gs://nope/b",
+            "s3://ok-bucket/data/../secret",
+        ):
+            with self.assertRaises(WDL.runtime.error.DownloadFailed):
+                runtime_download.check_allowed(cfg, uri)
+
+        # all schemes checked
+        cfg = self._allowlist_cfg("s3://ok/\n", schemes="[]")
+        with self.assertRaises(WDL.runtime.error.DownloadFailed):
+            runtime_download.check_allowed(cfg, "https://example.com/x")
+
+    def test_download_allowlist_fails_closed(self):
+        cfg = self._allowlist_cfg(None)
+        with self.assertRaises(WDL.runtime.error.DownloadFailed):
+            runtime_download.check_allowed(cfg, "s3://bucket/x")
+
+    def test_download_allowlist_precedes_cache(self):
+        cfg = self._allowlist_cfg("s3://ok/\n")
+        cfg.override({"download_cache": {"put": True, "get": True, "dir": os.path.join(self._dir, "dc")}})
+        with CallCache(cfg=cfg, logger=self.logger) as cache:
+            cache.memo_download("s3://bad/x", "/dev/null")
+            with self.assertRaises(WDL.runtime.error.DownloadFailed):
+                runtime_download.run_cached(cfg, self.logger, cache, "s3://bad/x", self._dir)
+
     def test_download_path_rejects_dot_segments(self):
         cfg = WDL.runtime.config.Loader(self.logger, [])
         cfg.override(

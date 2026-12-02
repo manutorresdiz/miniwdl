@@ -66,6 +66,57 @@ def _downloader(
     return getattr(cfg, "_downloaders")[1 if directory else 0].get(scheme, None)
 
 
+def _allowed_prefixes(cfg: config.Loader) -> list[str] | None:
+    """
+    Load (once per config) the prefixes from [download_allowlist] prefixes_file, or None if the
+    feature is disabled. Raises if the file is configured but unreadable (fail closed).
+    """
+    cached: Any = getattr(cfg, "_allowed_prefixes", False)
+    if cached is not False:
+        return cached
+    fn = cfg["download_allowlist"].get("prefixes_file", "").strip()
+    ans = None
+    if fn:
+        with open(fn) as infile:
+            ans = []
+            for line in infile:
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    ans.append(line)
+    setattr(cfg, "_allowed_prefixes", ans)
+    return ans
+
+
+def check_allowed(cfg: config.Loader, uri: str) -> None:
+    """
+    Raise DownloadFailed if [download_allowlist] is enabled and the URI (of a checked scheme) does
+    not begin with any allowed prefix.
+    """
+    from .error import DownloadFailed
+
+    try:
+        prefixes = _allowed_prefixes(cfg)
+    except Exception as exn:
+        raise DownloadFailed(
+            uri, f"unable to read download allowlist (download_allowlist.prefixes_file): {exn}"
+        ) from exn
+    if prefixes is None:
+        return
+    schemes = cfg["download_allowlist"].get_list("schemes")
+    scheme = uri.split(":", 1)[0].lower() if ":" in uri else ""
+    if schemes and scheme not in schemes:
+        return
+    # a string-prefix match must not be defeated by dot segments, e.g. s3://ok/../other
+    parsed = urlparse(uri)
+    if (
+        any(seg in (".", "..") for seg in parsed.path.split("/"))
+        or parsed.netloc != parsed.netloc.strip()
+    ):
+        raise DownloadFailed(uri, f"URI not permitted by download allowlist: {uri}")
+    if not any(uri.startswith(prefix) for prefix in prefixes):
+        raise DownloadFailed(uri, f"URI not permitted by download allowlist: {uri}")
+
+
 def able(cfg: config.Loader, uri: str | None, directory: bool = False) -> bool:
     """
     Returns True if uri appears to be a URI we know how to download
@@ -87,6 +138,7 @@ def run(
     from .error import DownloadFailed, RunFailed, Terminated
     from .task import run_local_task
 
+    check_allowed(cfg, uri)
     # reject URIs whose final path segment is "." or "..": they cannot name a
     # downloadable file or directory, and ".." would escape the download directory
     if urlparse(uri).path.rstrip("/").split("/")[-1] in (".", ".."):
@@ -149,6 +201,7 @@ def run_cached(
     Cached download logic: returns the file from the cache if available; otherwise, runs the
     download and puts it into the cache before returning
     """
+    check_allowed(cfg, uri)
     cached = cache.get_download(uri, directory=directory, logger=logger)
     if cached:
         return True, cached
