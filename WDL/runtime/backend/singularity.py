@@ -96,7 +96,7 @@ class SingularityContainer(SubprocessBase):
         }
         if self.run_id in TRANSFER_RUN_IDS:
             ans += self.cfg.get_list("singularity", "transfer_run_options")
-        else
+        else:
             ans += self.cfg.get_list("singularity", "run_options")
 
         mounts = self.prepare_mounts()
