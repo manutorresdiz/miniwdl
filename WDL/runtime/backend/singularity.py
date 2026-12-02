@@ -92,7 +92,7 @@ class SingularityContainer(SubprocessBase):
             "download-aria2c",
             "download-aws_s3_cp",
             "download-aws_s3_cp_directory",
-            "download-gsutil_cp"
+            "download-gsutil_cp",
         }
         if self.run_id in TRANSFER_RUN_IDS:
             ans += self.cfg.get_list("singularity", "transfer_run_options")
